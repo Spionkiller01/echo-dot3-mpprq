@@ -194,9 +194,20 @@ jobs:
         run: uv sync --locked
       # upstream's C unit tests (DEVELOPMENT.md "Build and test"; no firmware needed); crumpet's board.c is in the
       # tree, so the per-model checks (volume curve etc.) see it too
+      # as upstream's tests/run.py: a test that fails beside the others runs again alone; passing then it is flaky
+      # (a warning), not a failure
       - name: Unit tests
         working-directory: eda
-        run: make -j"$(nproc)" unit
+        run: |
+          set -o pipefail
+          make -k -j"$(nproc)" unit 2>&1 | tee ../unit.log && exit 0
+          failed=$(grep -oE '\[Makefile:[0-9]+: unit-[A-Za-z0-9_]+\]' ../unit.log | sed -E 's/.*: (unit-[A-Za-z0-9_]+)\]/\1/' | sort -u)
+          [ -n "$failed" ] || { echo "::error::unit tests failed, no target named"; exit 1; }
+          for t in $failed; do
+              echo "== $t again, alone"
+              make "$t" || { echo "::error::$t fails alone too"; exit 1; }
+              echo "::warning::$t is flaky (failed beside the others, passed alone)"
+          done
 
   publish:
     needs: [resolve, build, test]
@@ -238,7 +249,7 @@ jobs:
     steps:
       - name: Issue
         run: |
-          set -uo pipefail
+          set +e
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           # the run is still going (this job), so the failed jobs' logs come one by one from the API
           log=""
@@ -246,7 +257,7 @@ jobs:
               name=$(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$j" --jq .name)
               log="$log
           === job: $name
-          $(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$j/logs" 2>/dev/null | tail -n 60 | cut -c1-300)"
+          $(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$j/logs" 2>/dev/null | tail -n 60 | cut -c1-300 || true)"
           done
           {
             echo "The automatic crumpet build failed."
