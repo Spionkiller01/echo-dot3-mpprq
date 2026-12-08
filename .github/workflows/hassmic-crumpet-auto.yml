@@ -1,0 +1,264 @@
+# Automatic crumpet builds of echo-dot-assist's hassmic (Spionkiller01's fork; Crux4000's own workflow,
+# hassmic-crumpet.yml, stays as it is).
+#
+# Three times a week it looks for the newest echo-dot-assist release (betas included) that is at least MIN_AGE_DAYS
+# old, builds it for crumpet exactly as hassmic-crumpet.yml does (upstream at that release's commit + this repo's
+# hassmic/devices/crumpet, STUBS=1, NDK r21e), runs upstream's unit tests and publishes the package as a release of
+# this fork: tag crumpet-<upstream version>, assets hassmic-crumpet-<version>.tar.gz + .sha256.
+# Nothing here touches an Echo: installing is a separate, manual step (crumpet-update.sh on the owner's server).
+# A failed run opens an issue in this fork with the run's link and the last log lines.
+name: hassmic for crumpet (automatic)
+
+on:
+  schedule:
+    - cron: '17 3 * * 1,3,5'          # Mon, Wed, Fri 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag (e.g. v2026.12.03.223434-beta) or commit; empty = newest release at least min_age_days old'
+        required: false
+        default: ''
+      min_age_days:
+        description: 'Minimum age of the upstream release in days (when no tag is given)'
+        required: false
+        default: '2'
+      publish:
+        description: 'Publish a release in this fork'
+        type: boolean
+        default: true
+      force:
+        description: 'Build even if a release for this upstream tag exists already'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+  actions: read
+
+concurrency:
+  group: hassmic-crumpet-auto
+  cancel-in-progress: false
+
+env:
+  EDA_REPO: Gamer92000/echo-dot-assist
+  NDK_URL: https://dl.google.com/android/repository/android-ndk-r21e-linux-x86_64.zip
+  NDK_SHA256: ad7ce5467e18d40050dc51b8e7affc3e635c85bd8c59be62de32352328ed467e
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.r.outputs.tag }}
+      commit: ${{ steps.r.outputs.commit }}
+      version: ${{ steps.r.outputs.version }}
+      build: ${{ steps.r.outputs.build }}
+    steps:
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.tag }}
+          IN_AGE: ${{ inputs.min_age_days }}
+          IN_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          age=${IN_AGE:-2}
+          case "$age" in ''|*[!0-9]*) echo "::error::min_age_days must be a number"; exit 1;; esac
+          if [ -n "${IN_TAG:-}" ]; then
+              tag=$IN_TAG
+          else
+              cut=$(date -u -d "-$age days" +%FT%TZ)
+              tag=$(gh api "repos/$EDA_REPO/releases?per_page=100" \
+                    --jq "[.[] | select(.draft == false and .published_at <= \"$cut\")][0].tag_name // empty")
+              [ -n "$tag" ] || { echo "::error::no upstream release older than $cut"; exit 1; }
+          fi
+          commit=$(gh api "repos/$EDA_REPO/commits/$tag" --jq .sha)
+          case "$commit" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) echo "::error::cannot resolve $tag"; exit 1;; esac
+          # a tag of the fork's own: crumpet-<upstream version>; a bare commit becomes crumpet-git-<short id>
+          case "$tag" in v20*) version=${tag#v} ;; *) version=git-${commit:0:12} ;; esac
+          case "$version" in *[!A-Za-z0-9._-]*) echo "::error::odd version '$version'"; exit 1;; esac
+          build=true
+          if [ "${IN_FORCE:-false}" != true ] && gh release view "crumpet-$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              echo "::notice::crumpet-$version is published already: nothing to do"
+              build=false
+          fi
+          echo "tag=$tag commit=$commit version=$version build=$build"
+          { echo "tag=$tag"; echo "commit=$commit"; echo "version=$version"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      EDA_COMMIT: ${{ needs.resolve.outputs.commit }}
+      EDA_TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: echo-dot-assist at the release's commit
+        run: |
+          git init -q eda
+          git -C eda fetch -q --depth 1 "https://github.com/$EDA_REPO" "$EDA_COMMIT"
+          git -C eda checkout -q FETCH_HEAD
+          [ "$(git -C eda rev-parse HEAD)" = "$EDA_COMMIT" ]
+          rm -rf eda/devices/crumpet
+          cp -r hassmic/devices/crumpet eda/devices/crumpet
+
+      - name: NDK cache
+        id: ndk
+        uses: actions/cache@v4
+        with:
+          path: eda/toolchain/android-ndk-r21e
+          key: ndk-r21e
+      - name: NDK r21e
+        if: steps.ndk.outputs.cache-hit != 'true'
+        working-directory: eda
+        run: |
+          mkdir -p toolchain
+          curl -fsSL -o ndk.zip "$NDK_URL"
+          echo "$NDK_SHA256  ndk.zip" | sha256sum -c -
+          unzip -q ndk.zip -d toolchain
+          rm ndk.zip
+
+      - name: Build
+        working-directory: eda
+        run: make -j"$(nproc)" DEVICE=crumpet STUBS=1 all
+
+      - name: Package
+        working-directory: eda
+        run: |
+          set -euo pipefail
+          P=../hassmic-crumpet
+          mkdir -p $P/wakealign $P/system
+          cp build/crumpet/hassmic build/crumpet/runas build/crumpet/plugrun build/crumpet/otatool \
+             build/crumpet/mixcap build/crumpet/mixplay build/crumpet/pryon_test $P/
+          [ ! -f build/crumpet/latency ] || cp build/crumpet/latency $P/
+          cp devices/crumpet/device.conf devices/crumpet/hassmic.rc devices/crumpet/sepolicy.rules $P/
+          cp scripts/device/*.sh testdata/alexa_espeak.raw $P/
+          cp wakealign/*.wa wakealign/*.was $P/wakealign/
+          cp scripts/system/*.sh scripts/system/sepolicy-hassmic.rules $P/system/
+          cp LICENSE $P/LICENSE-echo-dot-assist
+          # NOTICE (what the binaries carry of others' work), as upstream's bundles have it; best effort
+          if DEVICE=crumpet sh -c '. scripts/lib/device.sh; device_load; notice_make' 2>/dev/null && [ -s build/crumpet/NOTICE ]; then
+              cp build/crumpet/NOTICE $P/
+          else
+              echo "::warning::no NOTICE made"
+          fi
+          {
+            echo "echo-dot-assist $EDA_COMMIT + echo-crumpet-twrp $GITHUB_SHA"
+            echo "built $(date -u +%FT%TZ)"
+            echo "upstream_tag=$EDA_TAG"
+            echo "upstream_commit=$EDA_COMMIT"
+            echo "fork_commit=$GITHUB_SHA"
+            echo "release=crumpet-$VERSION"
+          } > $P/BUILD-INFO
+          (cd $P && sha256sum hassmic runas plugrun otatool mixcap mixplay pryon_test > SHA256SUMS)
+          ls -l $P
+          file $P/hassmic
+          cd ..
+          tar -czf "hassmic-crumpet-$VERSION.tar.gz" --owner=0 --group=0 hassmic-crumpet
+          sha256sum "hassmic-crumpet-$VERSION.tar.gz" > "hassmic-crumpet-$VERSION.tar.gz.sha256"
+          cat "hassmic-crumpet-$VERSION.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hassmic-crumpet-${{ needs.resolve.outputs.version }}
+          path: |
+            hassmic-crumpet-*.tar.gz
+            hassmic-crumpet-*.tar.gz.sha256
+          retention-days: 30
+
+  test:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      EDA_COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: echo-dot-assist at the release's commit (+ crumpet)
+        run: |
+          git init -q eda
+          git -C eda fetch -q --depth 1 "https://github.com/$EDA_REPO" "$EDA_COMMIT"
+          git -C eda checkout -q FETCH_HEAD
+          rm -rf eda/devices/crumpet
+          cp -r hassmic/devices/crumpet eda/devices/crumpet
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopus-dev netcat-openbsd sbc-tools mksh
+      - uses: astral-sh/setup-uv@v6
+      - name: Python environment
+        working-directory: eda
+        run: uv sync --locked
+      # upstream's C unit tests (DEVELOPMENT.md "Build and test"; no firmware needed); crumpet's board.c is in the
+      # tree, so the per-model checks (volume curve etc.) see it too
+      - name: Unit tests
+        working-directory: eda
+        run: make -j"$(nproc)" unit
+
+  publish:
+    needs: [resolve, build, test]
+    if: needs.resolve.outputs.build == 'true' && (github.event_name == 'schedule' || inputs.publish)
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EDA_TAG: ${{ needs.resolve.outputs.tag }}
+      EDA_COMMIT: ${{ needs.resolve.outputs.commit }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: hassmic-crumpet-${{ needs.resolve.outputs.version }}
+      - name: Release
+        run: |
+          set -euo pipefail
+          sha256sum -c "hassmic-crumpet-$VERSION.tar.gz.sha256"
+          cat > notes.md <<EOF
+          hassmic for the Echo Dot 3 refresh (crumpet), built automatically.
+
+          - Upstream: [$EDA_TAG](https://github.com/$EDA_REPO/releases/tag/$EDA_TAG) (commit \`$EDA_COMMIT\`)
+          - Device files: this fork at \`$GITHUB_SHA\` (\`hassmic/devices/crumpet\` by Crux4000)
+          - Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          Unofficial: echo-dot-assist does not support crumpet. Install by hand only.
+          EOF
+          gh release create "crumpet-$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+             --title "crumpet $VERSION" --notes-file notes.md \
+             "hassmic-crumpet-$VERSION.tar.gz" "hassmic-crumpet-$VERSION.tar.gz.sha256"
+
+  report-failure:
+    needs: [resolve, build, test, publish]
+    if: failure()
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EDA_TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - name: Issue
+        run: |
+          set -uo pipefail
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          # the run is still going (this job), so the failed jobs' logs come one by one from the API
+          log=""
+          for j in $(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.conclusion == "failure") | .id'); do
+              name=$(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$j" --jq .name)
+              log="$log
+          === job: $name
+          $(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$j/logs" 2>/dev/null | tail -n 60 | cut -c1-300)"
+          done
+          {
+            echo "The automatic crumpet build failed."
+            echo
+            echo "- Upstream tag: \`${EDA_TAG:-?}\`"
+            echo "- Run: $url"
+            echo
+            echo "Last log lines:"
+            echo '```'
+            echo "$log"
+            echo '```'
+          } > body.md
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "crumpet build failed: ${EDA_TAG:-unknown tag}" \
+             --label build-failure --body-file body.md \
+          || gh issue create --repo "$GITHUB_REPOSITORY" --title "crumpet build failed: ${EDA_TAG:-unknown tag}" --body-file body.md
