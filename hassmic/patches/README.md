@@ -14,4 +14,4 @@ Remove one when upstream has the same change (`git apply --check` fails or rever
 
 | Patch | What | Upstream |
 |---|---|---|
-| (none yet) | | |
+| `0001-wake-sound-after-pause.patch` | A wake sound of one's own for the pause after the wake word (Wake sound "Automatic"): Sounds card "Wake sound after a pause"; without one the wake sound plays as before | declined upstream in #313 (one wake sound there) |
