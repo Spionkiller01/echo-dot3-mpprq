@@ -9,8 +9,8 @@
 # A failed run opens an issue in this fork with the run's link and the last log lines (or comments on the open
 # one); the next successful release closes it.
 # Pull requests: build and test only (nothing published), so a fix is tested before it is merged.
-# A push to main that changes the crumpet files, patches/ or this workflow (a merged fix) builds again at once.
-# patches/*.patch (own changes, patches/README.md) are applied to upstream's tree before the build; a release with
+# A push to main that changes hassmic/ (the crumpet files, hassmic/patches/) or this workflow builds again at once.
+# hassmic/patches/*.patch (own changes, hassmic/patches/README.md; patches/ at the top is Crux4000's, not ours) are applied to upstream's tree before the build; a release with
 # them is crumpet-<upstream version>-p<n>.
 name: hassmic for crumpet (automatic)
 
@@ -18,13 +18,11 @@ on:
   pull_request:
     paths:
       - 'hassmic/**'
-      - 'patches/**'
       - '.github/workflows/hassmic-crumpet-auto.yml'
   push:
     branches: [main]
     paths:
       - 'hassmic/**'
-      - 'patches/**'
       - '.github/workflows/hassmic-crumpet-auto.yml'
   schedule:
     - cron: '17 3 * * 1,3,5'          # Mon, Wed, Fri 03:17 UTC
@@ -73,7 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0                # the patch set's number: commits that changed patches/
+          fetch-depth: 0                # the patch set's number: commits that changed hassmic/patches/
       - id: r
         env:
           GH_TOKEN: ${{ github.token }}
@@ -108,7 +106,7 @@ jobs:
               echo "::notice::$tag is older than the newest release here ($newest): nothing to do"
               build=false
           fi
-          if ls patches/*.patch > /dev/null 2>&1; then version="$version-p$(git rev-list --count HEAD -- patches)"; fi
+          if ls hassmic/patches/*.patch > /dev/null 2>&1; then version="$version-p$(git rev-list --count HEAD -- hassmic/patches)"; fi
           # a pull request is always built and tested: that is its point, published or not
           if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "${IN_FORCE:-false}" != true ] && gh release view "crumpet-$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
               echo "::notice::crumpet-$version is published already: nothing to do"
@@ -137,9 +135,9 @@ jobs:
           rm -rf eda/devices/crumpet
           cp -r hassmic/devices/crumpet eda/devices/crumpet
 
-      - name: Own patches (patches/)
+      - name: Own patches (hassmic/patches/)
         run: |
-          for p in patches/*.patch; do
+          for p in hassmic/patches/*.patch; do
               [ -e "$p" ] || continue
               echo "== $p"
               git -C eda apply --verbose "../$p" || { echo "::error::$p does not apply to $EDA_TAG: redo it against this release"; exit 1; }
@@ -191,7 +189,7 @@ jobs:
             echo "upstream_tag=$EDA_TAG"
             echo "upstream_commit=$EDA_COMMIT"
             echo "fork_commit=$GITHUB_SHA"
-            echo "patches=$(cd .. && ls patches/*.patch 2>/dev/null | xargs -r -n1 basename | paste -sd, -)"
+            echo "patches=$(cd .. && ls hassmic/patches/*.patch 2>/dev/null | xargs -r -n1 basename | paste -sd, -)"
             echo "release=crumpet-$VERSION"
           } > $P/BUILD-INFO
           (cd $P && sha256sum hassmic runas plugrun otatool mixcap mixplay pryon_test > SHA256SUMS)
@@ -225,7 +223,7 @@ jobs:
           git -C eda checkout -q FETCH_HEAD
           rm -rf eda/devices/crumpet
           cp -r hassmic/devices/crumpet eda/devices/crumpet
-          for p in patches/*.patch; do
+          for p in hassmic/patches/*.patch; do
               [ -e "$p" ] || continue
               git -C eda apply "../$p" || { echo "::error::$p does not apply"; exit 1; }
           done
@@ -280,7 +278,7 @@ jobs:
 
           - Upstream: [$EDA_TAG](https://github.com/$EDA_REPO/releases/tag/$EDA_TAG) (commit \`$EDA_COMMIT\`)
           - Device files: this fork at \`$GITHUB_SHA\` (\`hassmic/devices/crumpet\` by Crux4000)
-          $(for p in fork/patches/*.patch; do [ -e "$p" ] && echo "- Patch: \`$(basename "$p")\`: $(sed -n 's/^Subject: \(\[PATCH\] \)\{0,1\}//p' "$p" | head -1)"; done)
+          $(for p in fork/hassmic/patches/*.patch; do [ -e "$p" ] && echo "- Patch: \`$(basename "$p")\`: $(sed -n 's/^Subject: \(\[PATCH\] \)\{0,1\}//p' "$p" | head -1)"; done)
           - Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
 
           Unofficial: echo-dot-assist does not support crumpet. Install by hand only.

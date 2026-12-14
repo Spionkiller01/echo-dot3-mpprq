@@ -1,15 +1,15 @@
 # Own changes to echo-dot-assist (crumpet only)
 
-Each `*.patch` here is applied, in name order, to upstream's tree at the release being built, after
+Each `*.patch` here (`hassmic/patches/`; the top-level `patches/` is Crux4000's own, for his tooling) is applied, in name order, to upstream's tree at the release being built, after
 `hassmic/devices/crumpet` is copied in (`git apply`, by `.github/workflows/hassmic-crumpet-auto.yml`). The build and
 upstream's unit tests then run with them. A release built with patches is tagged `crumpet-<upstream version>-p<n>`,
-`n` being the number of commits that changed this folder (so a changed patch set is a newer release), and its notes
+`n` being the number of commits that changed this folder (`hassmic/patches/`) (so a changed patch set is a newer release), and its notes
 and `BUILD-INFO` list the patches.
 
 A patch that no longer applies to a new upstream release fails the build: an issue is opened and the fix (the patch
 redone against the new release) comes as a pull request.
 
-Make one: change upstream's tree at the release's commit, commit, `git format-patch -1 --stdout > patches/NNNN-name.patch`.
+Make one: change upstream's tree at the release's commit, commit, `git format-patch -1 --stdout > hassmic/patches/NNNN-name.patch`.
 Remove one when upstream has the same change (`git apply --check` fails or reverses cleanly).
 
 | Patch | What | Upstream |
