@@ -1,17 +1,10 @@
-From f6faf731d60e625537b787d1bf1c3bdbfad23a30 Mon Sep 17 00:00:00 2001
+From 75f3bb23a4cfc2c9bdbc0f8a06651bf5a38a60d8 Mon Sep 17 00:00:00 2001
 From: Spionkiller01 <Spionkiller01@users.noreply.github.com>
-Date: Mon, 14 Dec 2026 12:08:46 +0100
+Date: Wed, 16 Dec 2026 18:26:10 +0100
 Subject: [PATCH] Sounds: a wake sound of one's own for the pause after the
  wake word (Automatic)
 
-A sound of its own on the Sounds card, "Wake sound after a pause" (id wake_pause, state/sounds/wake_pause.wav, 48 kHz
-mono, 2 s at most): with Wake sound on Automatic, the pause after the wake word plays it instead of the wake sound.
-Without an upload the wake sound plays there as before; the button, follow-ups, barge-in and "On" keep the wake sound.
-It has no stock sound (never looked for), Play previews what would play, a stop drops it as the wake sound.
-Tests: sounds_test (id, length, upload/delete), fake_web_sounds (the tile, refusals, play), fake_ha_wake_sound (the
-pause plays one's own, deleted the wake sound again).
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+A sound of its own on the Sounds card, "Wake sound after a pause" (id wake_pause, state/sounds/wake_pause.wav, 48 kHz mono, 2 s at most): with Wake sound on Automatic, the pause after the wake word plays it instead of the wake sound. Without an upload the wake sound plays there as before; the button, follow-ups, barge-in and "On" keep the wake sound. It has no stock sound (never looked for), Play previews what would play, a stop drops it as the wake sound. Tests: sounds_test (id, length, upload/delete), fake_web_sounds (the tile, refusals, play), fake_ha_wake_sound (the pause plays one's own, deleted the wake sound again).
 ---
  src/hassmic/main.c          | 19 +++++++-----
  src/hassmic/sounds.c        |  9 ++++--
@@ -23,10 +16,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  7 files changed, 136 insertions(+), 24 deletions(-)
 
 diff --git a/src/hassmic/main.c b/src/hassmic/main.c
-index af197e6..e84fed1 100644
+index d9e1038..0106375 100644
 --- a/src/hassmic/main.c
 +++ b/src/hassmic/main.c
-@@ -105,7 +105,7 @@ static atomic_int sounds_pending;
+@@ -106,7 +106,7 @@ static atomic_int sounds_pending;
  static void sound_queue(enum sound s) { atomic_fetch_or(&sounds_pending, 1 << s); }                          /* played by the earcon thread */
  /* The sounds with a switch.  Not Identify or Drop In's: the one was asked for, the others say a microphone is open to
   * someone else; nor what only borrows a Bluetooth sound (web_approved, improv_authorized, arb_paired): those call sound_queue */
@@ -35,7 +28,7 @@ index af197e6..e84fed1 100644
  /* Setting wake_sound: off, on, or auto (issue #313): a wake word's run starts without the sound, which plays only when
   * nothing is said within the wait after the word (wakeauto.h).  The button's sound, a follow-up's and a barge-in by
   * the button play as with "on": only a wake word has a word to go straight on from */
-@@ -126,7 +126,7 @@ static void wake_sound_word(void)                   /* lock held: a wake word's
+@@ -127,7 +127,7 @@ static void wake_sound_word(void)                   /* lock held: a wake word's
  }
  static void wake_sound_drop(void)                   /* lock held: what the wake word's sound was for is over */
  {
@@ -44,7 +37,7 @@ index af197e6..e84fed1 100644
      wake_auto.state = WAKEAUTO_OFF; wake_auto_armed = wake_auto_next = 0; wake_auto_quiet = 0;
  }
  
-@@ -1389,8 +1389,9 @@ void core_identify(void)
+@@ -1403,8 +1403,9 @@ void core_identify(void)
      fprintf(stderr, "identify: rainbow for %d s\n", IDENTIFY_MS / 1000);
  }
  
@@ -56,20 +49,20 @@ index af197e6..e84fed1 100644
  
  int core_dnd(int set)
  {
-@@ -2261,8 +2262,10 @@ static void send_out(const int16_t *pcm, size_t n, int sound)
+@@ -2279,8 +2280,10 @@ static void send_out(const int16_t *pcm, size_t n, int sound)
      case WAKEAUTO_PAUSE:
          /* the run listens on (Home Assistant waits 15 s for speech to begin): the sound now, in the pause */
          if (use_earcon == WAKE_SOUND_AUTO && state == LISTENING) {
--            fprintf(stderr, "wake sound: nothing said within %d ms of the wake word, played (silence to Home Assistant while it sounds)\n", WAKEAUTO_WAIT_MS);
+-            LOGT(LOG_REQUESTS, "wake sound: nothing said within %d ms of the wake word, played (silence to Home Assistant while it sounds)\n", WAKEAUTO_WAIT_MS);
 -            sound_request(SND_WAKE);
 +            int own = (int) sound_own_ms(SND_WAKE_PAUSE);       /* state/sounds/wake_pause.wav: one's own for this case */
-+            fprintf(stderr, "wake sound: nothing said within %d ms of the wake word, played %s (silence to Home Assistant while it sounds)\n",
-+                    WAKEAUTO_WAIT_MS, own ? "one's own pause sound" : "the wake sound");
++            LOGT(LOG_REQUESTS, "wake sound: nothing said within %d ms of the wake word, played %s (silence to Home Assistant while it sounds)\n",
++                 WAKEAUTO_WAIT_MS, own ? "one's own pause sound" : "the wake sound");
 +            sound_request(own ? SND_WAKE_PAUSE : SND_WAKE);
              wake_auto_quiet = 1;
          }
          break;
-@@ -3556,8 +3559,8 @@ static void *earcon_thread(void *arg)
+@@ -3595,8 +3598,8 @@ static void *earcon_thread(void *arg)
      static short tone[N], beep[N];
      static const char *const snd_names[SND_COUNT] = { "wake", "touch", "mics off", "mics on", "volume", "bluetooth connected",
                                                                  "bluetooth disconnected", "identify", "drop in", "call connected",
@@ -81,10 +74,10 @@ index af197e6..e84fed1 100644
      for (int i = 0; i < N; i++) {           /* 120 ms rising two-tone blip with 10 ms fades */
          double f = i < N / 2 ? 880.0 : 1320.0, env = fmin(1.0, fmin(i, N - i) / (RATE * 0.01));
 diff --git a/src/hassmic/sounds.c b/src/hassmic/sounds.c
-index c2ad376..1bda530 100644
+index 38764fe..f90655c 100644
 --- a/src/hassmic/sounds.c
 +++ b/src/hassmic/sounds.c
-@@ -22,6 +22,7 @@ static const char *const names[SND_COUNT] = { "ui_wakesound", "ui_wakesound_touc
+@@ -23,6 +23,7 @@ static const char *const names[SND_COUNT] = { "ui_wakesound", "ui_wakesound_touc
                                                "state_setup_discovery_beacon",       /* stock's "here I am" while in setup */
                                                "comms_drop_in_incoming", "comms_call_connected", "comms_call_disconnected",
                                                "comms_call_incoming_ringtone", "comms_outbound_ringtone",      /* Drop In (dropin.c) */
@@ -92,7 +85,7 @@ index c2ad376..1bda530 100644
                                                /* PuffinApp's EarconsAudioProvider (libEarconAdapter.so): timerDefault and
                                                 * alarmDefault; the Echo Shows' alarms app has the same files */
                                                "system_alerts_melodic_02", "system_alerts_melodic_01",
-@@ -30,7 +31,8 @@ static const char *const names[SND_COUNT] = { "ui_wakesound", "ui_wakesound_touc
+@@ -31,7 +32,8 @@ static const char *const names[SND_COUNT] = { "ui_wakesound", "ui_wakesound_touc
  static const char *const ids[SND_COUNT] = { [SND_WAKE] = "wake", [SND_TOUCH] = "touch", [SND_MICS_OFF] = "mics_off", [SND_MICS_ON] = "mics_on",
                                              [SND_VOLUME] = "volume", [SND_BT_ON] = "bluetooth_on", [SND_BT_OFF] = "bluetooth_off",
                                              [SND_IDENTIFY] = "identify", [SND_DROPIN] = "drop_in", [SND_CALL_ON] = "call_on",
@@ -102,7 +95,7 @@ index c2ad376..1bda530 100644
  static struct { short *pcm; size_t n; unsigned rate; int tried; } cache[SND_COUNT];
  static atomic_int gen[SND_COUNT];           /* an upload or delete: the earcon thread reads that sound again */
  static int seen[SND_COUNT];                 /* the earcon thread's */
-@@ -242,7 +244,7 @@ static short *load_stock(enum sound s, size_t *samples, unsigned *rate)
+@@ -243,7 +245,7 @@ static short *load_stock(enum sound s, size_t *samples, unsigned *rate)
      return load_zip(names[s], samples, rate);
  }
  
@@ -111,7 +104,7 @@ index c2ad376..1bda530 100644
  
  int sound_get(enum sound s, const short **pcm, size_t *samples, unsigned *rate)
  {
-@@ -259,6 +261,7 @@ int sound_get(enum sound s, const short **pcm, size_t *samples, unsigned *rate)
+@@ -260,6 +262,7 @@ int sound_get(enum sound s, const short **pcm, size_t *samples, unsigned *rate)
              if ((cache[s].pcm = load_file(path, &cache[s].n, &cache[s].rate))) goto done;
              if (s == SND_CUSTOM) { fprintf(stderr, "sound %s: none uploaded, using the built-in tone\n", names[s]); goto done; }
          }
@@ -119,7 +112,7 @@ index c2ad376..1bda530 100644
          cache[s].pcm = load_stock(s, &cache[s].n, &cache[s].rate);
          if (!cache[s].pcm) fprintf(stderr, "sound %s: not on this image, using the built-in tone\n", names[s]);
      }
-@@ -290,7 +293,7 @@ int sound_present(enum sound s)
+@@ -291,7 +294,7 @@ int sound_present(enum sound s)
  int sound_stock_present(enum sound s)
  {
      char path[300]; const char *dir = earcon_dir();
@@ -344,10 +337,10 @@ index 2fa2806..4bbd8c5 100644
      _Static_assert(sizeof names / sizeof names[0] == SND_COUNT, "a name per sound");
      for (int s = 0; s < SND_COUNT; s++) {
 diff --git a/web/app.js b/web/app.js
-index 9a21b20..9fc2745 100644
+index fb52ba7..be10b37 100644
 --- a/web/app.js
 +++ b/web/app.js
-@@ -935,6 +935,7 @@ function timerSoundBox() {
+@@ -978,6 +978,7 @@ function timerSoundBox() {
  // why).  Each Echo keeps its own: exports and copies leave them out, a factory reset deletes them
  const SOUNDS = {
    wake: ['Wake sound', 'The Echo starts listening after the wake word'],
@@ -355,7 +348,7 @@ index 9a21b20..9fc2745 100644
    touch: ['Action button', 'The button starts listening'],
    mics_off: ['Microphone off', 'The mic button turns the microphones off'],
    mics_on: ['Microphone on', 'The mic button turns them back on'],
-@@ -953,6 +954,7 @@ const SOUND_SWITCH = { wake: 'wake_sound', touch: 'sound_touch', mics_off: 'soun
+@@ -996,6 +997,7 @@ const SOUND_SWITCH = { wake: 'wake_sound', touch: 'sound_touch', mics_off: 'soun
    bluetooth_on: 'sound_bluetooth_on', bluetooth_off: 'sound_bluetooth_off' };
  const soundSwitch = (name) => Object.values(SOUND_SWITCH).includes(name);
  const BLIP = ['wake', 'touch', 'identify'];       // main.c earcon_thread: where none is on the firmware, the short blip plays
@@ -363,7 +356,7 @@ index 9a21b20..9fc2745 100644
  const sndBusy = {};
  let sndCtl = null;
  
-@@ -989,14 +991,15 @@ const soundUpload = (snd, file) => soundDo(snd.id, 'Converting…', async () =>
+@@ -1032,14 +1034,15 @@ const soundUpload = (snd, file) => soundDo(snd.id, 'Converting…', async () =>
  const soundDelete = async (snd) => {
    const [name] = SOUNDS[snd.id] || [snd.id];
    if (await ask({ title: `Delete your ${soundWord(name)}?`, ok: 'Delete', danger: true,
@@ -381,7 +374,7 @@ index 9a21b20..9fc2745 100644
    ['Identify', 'identify'], ['Drop In', 'drop_in', 'call_on', 'call_off', 'ring_in', 'ring_out']];
  
  // The wake sound's tile: a switch as every tile has.  When it plays (always, or only after a pause) is the row of the
-@@ -1135,13 +1138,13 @@ function renderSounds() {
+@@ -1178,13 +1181,13 @@ function renderSounds() {
    for (const snd of state.sounds || []) {
      const c = sndCtl.tiles.get(snd.id), busy = sndBusy[snd.id];
      if (!c) continue;
