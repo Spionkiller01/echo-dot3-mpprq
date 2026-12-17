@@ -15,3 +15,4 @@ Remove one when upstream has the same change (`git apply --check` fails or rever
 | Patch | What | Upstream |
 |---|---|---|
 | `0001-wake-sound-after-pause.patch` | A wake sound of one's own for the pause after the wake word (Wake sound "Automatic"): Sounds card "Wake sound after a pause"; without one the wake sound plays as before | declined upstream in #313 (one wake sound there) |
+| `0002-arb-offset-hassmic-mode.patch` | Arbitration: the setting `arbitration_offset` (dB) counts in hassmic mode too, not only in Kiosk Satellite mode. The living-room Dot 3 lost every round to the Dot 2 in the quieter bedroom next door (signal to noise, not loudness) and the Dot 2 then often heard nothing of the command. Set on crumpet: +6 | not proposed yet |
