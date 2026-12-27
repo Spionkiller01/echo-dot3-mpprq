@@ -1,0 +1,123 @@
+From 330ff2f503baad336d4b47be10d3223c31137644 Mon Sep 17 00:00:00 2001
+From: Spionkiller01 <Spionkiller01@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 15:29:03 +0100
+Subject: [PATCH] Wake sound "Automatic": the room's level from before the wake
+ word
+
+wakeauto took micgain's noise_db for the room. That is a minimum follower for the gain: it drops to the
+quietest 10 ms at once (-75 dBFS at the lowest), rises 3 dB/s, runs only while a request streams, and is
+carried into the next wake word. So from the second or third request on the line (floor + 6 dB) lay in
+the room's own noise, and that noise counted as the talker going on: no wake sound in most pauses.
+
+Replayed on a capture of 12 runs from a Dot 3 (2026-12-08) with the real micgain.c and wakeauto.c: 2 or 3
+of 8 pauses found; with the median level of the second before the wake word 8 of 8, and 4 of 4 commands
+said straight on still without a sound. The gain itself is unchanged.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/hassmic/main.c         | 19 ++++++++++++++++---
+ src/hassmic/wakeauto.c     | 11 +++++++++++
+ src/hassmic/wakeauto.h     |  7 +++++++
+ tests/unit/wakeauto_test.c |  9 +++++++++
+ 4 files changed, 43 insertions(+), 3 deletions(-)
+
+diff --git a/src/hassmic/main.c b/src/hassmic/main.c
+index 59050d9..2788059 100644
+--- a/src/hassmic/main.c
++++ b/src/hassmic/main.c
+@@ -2442,6 +2442,19 @@ static int sound_in(uint64_t at, size_t n)
+     return 0;
+ }
+ 
++/* lock held, capture thread.  crumpet patch 0004: the room's level for the wake sound "auto", from the second that ends
++ * 100 ms ahead of the wake word (wakeauto_room); the gain's floor where the ring has no such second */
++static float wake_room_db(float talker_db)
++{
++    enum { BLOCK = CAP_RATE / 10, BLOCKS = 10 };
++    float db[BLOCKS]; int n = 0;
++    uint64_t oldest = ring_n > RING_SAMPLES ? ring_n - RING_SAMPLES : 0;
++    if (keyword_db > 0 || kw_begin >= ring_n) return mic_gain.noise_db;
++    for (int i = 0; i < BLOCKS && kw_begin >= oldest + (uint64_t)(i + 2) * BLOCK; i++)
++        db[n++] = ring_db(kw_begin - (uint64_t)(i + 2) * BLOCK, kw_begin - (uint64_t)(i + 1) * BLOCK);
++    return n < BLOCKS / 2 ? mic_gain.noise_db : wakeauto_room(db, n, talker_db);
++}
++
+ /* lock held: a pipeline's (or a changed setting's) first audio is at: the gain, the end and noise reduction start
+  * there.  RNNoise first hears the ring's second before it (warm_pos, warm_end: tx_pump), local wake word only */
+ static void mic_begin(uint64_t at)
+@@ -2458,9 +2471,9 @@ static void mic_begin(uint64_t at)
+     if (lg && mic_end.mode) fprintf(stderr, ", end heard here: %s", micend_names[mic_end.mode]);
+     if (wake_auto_armed) {                          /* once a run: a changed setting starts the gain again, not this */
+         wake_auto_armed = 0;
+-        wakeauto_start(&wake_auto, micgain_talker_db(&mic_gain), mic_gain.noise_db, at, talker_from > at ? talker_from : at,
+-                       WAKEAUTO_WAIT_MS, ring_speech);
+-        if (lg) fprintf(stderr, ", wake sound after a pause only");
++        float talker = micgain_talker_db(&mic_gain), room = wake_room_db(talker);
++        wakeauto_start(&wake_auto, talker, room, at, talker_from > at ? talker_from : at, WAKEAUTO_WAIT_MS, ring_speech);
++        if (lg) fprintf(stderr, ", wake sound after a pause only (room %.1f dBFS, the gain's floor %.1f)", room, mic_gain.noise_db);
+     }
+     if (lg) fprintf(stderr, "\n");
+     warm_pos = warm_end = 0;
+diff --git a/src/hassmic/wakeauto.c b/src/hassmic/wakeauto.c
+index 35d7df9..9eaeade 100644
+--- a/src/hassmic/wakeauto.c
++++ b/src/hassmic/wakeauto.c
+@@ -40,6 +40,17 @@ void wakeauto_start(struct wakeauto *w, float talker_db, float floor_db, uint64_
+     w->state = WAKEAUTO_WAIT;
+ }
+ 
++float wakeauto_room(float *db, int n, float talker_db)
++{
++    for (int i = 1; i < n; i++) {
++        float v = db[i]; int j = i;
++        for (; j && db[j - 1] > v; j--) db[j] = db[j - 1];
++        db[j] = v;
++    }
++    float room = db[(n - 1) / 2];
++    return room > talker_db - 5 ? talker_db - 5 : room;
++}
++
+ int wakeauto_run(struct wakeauto *w, const int16_t *pcm, size_t n, int own)
+ {
+     if (w->state != WAKEAUTO_WAIT) return 0;
+diff --git a/src/hassmic/wakeauto.h b/src/hassmic/wakeauto.h
+index 75cdbb5..30444dd 100644
+--- a/src/hassmic/wakeauto.h
++++ b/src/hassmic/wakeauto.h
+@@ -40,6 +40,13 @@ struct wakeauto {
+  * first sample wakeauto_run will get; from: where the wake word ended (frames before it are the word) */
+ void wakeauto_start(struct wakeauto *w, float talker_db, float floor_db, uint64_t at, uint64_t from, int wait_ms,
+                     int (*speech)(uint64_t from, uint64_t to));
++/* The room's level for wakeauto_start (crumpet patch 0004): the median of n levels (dBFS) of blocks from just before the
++ * wake word, sorted in place.  Not micgain.h's noise_db: that follows the quietest 10 ms at once (down to -75 dBFS),
++ * rises 3 dB/s and only while a request streams, so from the second request on it stood 4-6 dB under the room, the line
++ * (floor + 6 dB) in the room's own noise, and that noise with the VAD's yes was "speech": no sound in most pauses.
++ * The median: someone talking for part of that second does not count.  At most 5 dB under the talker, so that a voice
++ * before the word (a TV) does not lift the line out of the command's reach */
++float wakeauto_room(float *db, int n, float talker_db);
+ /* 16 kHz mono, the level as heard (before the gain); own: our sounds are in it.  WAKEAUTO_SPEECH or WAKEAUTO_PAUSE in
+  * the call that decided it (once), else 0 */
+ int wakeauto_run(struct wakeauto *w, const int16_t *pcm, size_t n, int own);
+diff --git a/tests/unit/wakeauto_test.c b/tests/unit/wakeauto_test.c
+index 9df59c8..9c4f696 100644
+--- a/tests/unit/wakeauto_test.c
++++ b/tests/unit/wakeauto_test.c
+@@ -68,6 +68,15 @@ int main(void)
+     srand(1);
+     size_t n; double at; int r;
+ 
++    /* the room's level (crumpet patch 0004): the median, whatever the order; a voice in 4 of the 10 blocks does not
++     * count, one in all of them at most to 5 dB under the talker */
++    { float q[10] = { -67, -75, -66, -68, -67, -69, -66, -67, -68, -67 }, v[10] = { -45, -67, -46, -68, -67, -44, -67, -45, -66, -68 };
++      float tv[10] = { -50, -51, -49, -50, -52, -50, -50, -49, -51, -50 }, one[1] = { -70 };
++      check(wakeauto_room(q, 10, -50) == -67, "the room, one quiet dip in it", -67);
++      double x = wakeauto_room(v, 10, -50); check(x <= -66 && x >= -68, "the room, someone talking for 0.4 s of it", x);
++      check(wakeauto_room(tv, 10, -50) == -55, "a TV as loud as the talker: 5 dB under the talker", -55);
++      check(wakeauto_room(one, 1, -50) == -70, "one block", -70); }
++
+     /* the wake word (0.6 s), then the room: the sound once the wait is over, counted from the word's end */
+     n = make(0, 0.6, -50); n = make(n, 2, -200);
+     r = run(-50, 0.6, n, 0, 0, &at);
+-- 
+2.43.0
+
