@@ -1,0 +1,117 @@
+From 2b3f727432a30b2df9113f0a7878d51e1fb8ab97 Mon Sep 17 00:00:00 2001
+From: Spionkiller01 <Spionkiller01@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:07:25 +0100
+Subject: [PATCH] Wake sound "Automatic": look at what the ring already holds
+ before playing it
+
+The pause is decided on the stream, which runs 0.5 to 1 s behind the microphone after a wake word
+(arbitration, the aligner's window, catching up). Measured 2026-12-27 on a Dot 3: the command began 1.06 s
+after the word, the sound started at 1.55 s, 0.5 s into it; Home Assistant then got 1.1 s of silence for
+the talker's voice and ended the request.
+
+Once the wait is over, the audio past the stream's position is now looked at too, up to the microphone's
+newest: speech there, no sound. Nobody there: the sound at the same time as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/hassmic/main.c         | 23 +++++++++++++++++++++++
+ src/hassmic/wakeauto.c     |  5 +++++
+ src/hassmic/wakeauto.h     |  3 +++
+ tests/unit/wakeauto_test.c | 12 ++++++++++++
+ 4 files changed, 43 insertions(+)
+
+diff --git a/src/hassmic/main.c b/src/hassmic/main.c
+index 2788059..b5d8f62 100644
+--- a/src/hassmic/main.c
++++ b/src/hassmic/main.c
+@@ -2384,6 +2384,28 @@ static int kiosk_score(uint64_t end, int simulated)
+  *   micAsr (4 triggers, 2026-09-30), as loud as a quiet talker.  The gain took it for speech and came down for the
+  *   command behind it (-32 instead of -26 dBFS in Home Assistant's recording), so it holds still while a sound plays,
+  *   and over audio earsup held back across one.  sound: this audio has one in it (sound_in, earsup). */
++static int sound_in(uint64_t at, size_t n);
++/* crumpet patch 0005, capture thread, lock held: the wait is over with nothing said, as far as the stream is.  That is
++ * behind the microphone (arbitration, the aligner's 0.5 s, the replay's catching up): what the ring has past it is
++ * looked at before the sound.  Else it played over a talker 0.5 s into the command, and Home Assistant got silence for
++ * the 1.1 s after it and ended the request (Dot 3, 2026-12-27).  1: the talker went on */
++static int wake_auto_ahead(void)
++{
++    struct wakeauto *w = &wake_auto;
++    if (!w->speech || w->at >= ring_n || ring_n - w->at > RING_SAMPLES) return 0;      /* no ring (Home Assistant's wake word) */
++    size_t n = (size_t)(ring_n - w->at) / 160;
++    if (!n) return 0;
++    wakeauto_more(w, n * 160);
++    for (; n; n--) {
++        int16_t f[160]; uint64_t at = w->at;
++        for (size_t i = 0; i < 160; i++) f[i] = ring[(at + i) % RING_SAMPLES];
++        int r = wakeauto_run(w, f, 160, sound_in(at, 160));
++        if (r) return r == WAKEAUTO_SPEECH;
++    }
++    w->state = WAKEAUTO_PAUSE;
++    return 0;
++}
++
+ static void send_out(const int16_t *pcm, size_t n, int sound)
+ {
+     static int16_t out[1024 + MICDENOISE_FRAME];
+@@ -2395,6 +2417,7 @@ static void send_out(const int16_t *pcm, size_t n, int sound)
+     case WAKEAUTO_PAUSE:
+         /* the run listens on (Home Assistant waits 15 s for speech to begin): the sound now, in the pause */
+         if (use_earcon == WAKE_SOUND_AUTO && state == LISTENING) {
++            if (wake_auto_ahead()) { LOGT(LOG_REQUESTS, "wake sound: speech followed the wake word by now, none\n"); break; }
+             int own = (int) sound_own_ms(SND_WAKE_PAUSE);       /* state/sounds/wake_pause.wav: one's own for this case */
+             LOGT(LOG_REQUESTS, "wake sound: nothing said within %d ms of the wake word, played %s (silence to Home Assistant while it sounds)\n",
+                  WAKEAUTO_WAIT_MS, own ? "one's own pause sound" : "the wake sound");
+diff --git a/src/hassmic/wakeauto.c b/src/hassmic/wakeauto.c
+index 9eaeade..67761e6 100644
+--- a/src/hassmic/wakeauto.c
++++ b/src/hassmic/wakeauto.c
+@@ -51,6 +51,11 @@ float wakeauto_room(float *db, int n, float talker_db)
+     return room > talker_db - 5 ? talker_db - 5 : room;
+ }
+ 
++void wakeauto_more(struct wakeauto *w, size_t n)
++{
++    w->state = WAKEAUTO_WAIT; w->wait = w->frames + (int)(n / FRAME);
++}
++
+ int wakeauto_run(struct wakeauto *w, const int16_t *pcm, size_t n, int own)
+ {
+     if (w->state != WAKEAUTO_WAIT) return 0;
+diff --git a/src/hassmic/wakeauto.h b/src/hassmic/wakeauto.h
+index 30444dd..e395060 100644
+--- a/src/hassmic/wakeauto.h
++++ b/src/hassmic/wakeauto.h
+@@ -50,4 +50,7 @@ float wakeauto_room(float *db, int n, float talker_db);
+ /* 16 kHz mono, the level as heard (before the gain); own: our sounds are in it.  WAKEAUTO_SPEECH or WAKEAUTO_PAUSE in
+  * the call that decided it (once), else 0 */
+ int wakeauto_run(struct wakeauto *w, const int16_t *pcm, size_t n, int own);
++/* After WAKEAUTO_PAUSE (crumpet patch 0005): wait on for n more samples, what was heard so far counting.  The stream runs
++ * up to ~1 s behind the microphone after a wake word, so by the pause's decision the talker may be speaking already */
++void wakeauto_more(struct wakeauto *w, size_t n);
+ #endif
+diff --git a/tests/unit/wakeauto_test.c b/tests/unit/wakeauto_test.c
+index 9c4f696..e7281cb 100644
+--- a/tests/unit/wakeauto_test.c
++++ b/tests/unit/wakeauto_test.c
+@@ -85,6 +85,18 @@ int main(void)
+     r = run(-50, 0, n, 0, 0, &at);
+     check(r == WAKEAUTO_SPEECH && at < 0.5, "the word itself counted: speech within the tail's time, at", at);
+ 
++    /* crumpet patch 0005: a pause of 1.06 s, then the command, the stream 0.5 s behind: looked on, the talker's speech;
++     * and nobody: still a pause */
++    for (int say = 1; say >= 0; say--) {
++        struct wakeauto w; int first, then;
++        n = make(0, 1.06, -200); n = make(n, 2, say ? -50 : -200);
++        wakeauto_start(&w, -50, -67, 0, 0, WAKEAUTO_WAIT_MS, vad);
++        first = wakeauto_run(&w, buf, RATE, 0);
++        wakeauto_more(&w, RATE / 2);
++        then = wakeauto_run(&w, buf + RATE, RATE / 2, 0);
++        check(first == WAKEAUTO_PAUSE && then == (say ? WAKEAUTO_SPEECH : WAKEAUTO_PAUSE), say ? "looked on: the talker by now" : "looked on: nobody", then);
++    }
++
+     /* straight on: the command right after the word, none */
+     n = make(0, 0.6, -50); n = make(n, 2, -50);
+     r = run(-50, 0.6, n, 0, 0, &at);
+-- 
+2.43.0
+
