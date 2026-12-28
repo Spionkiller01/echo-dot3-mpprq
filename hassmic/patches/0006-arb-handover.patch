@@ -1,0 +1,446 @@
+From afa22f14c8bc5077d38f29636a8796a67ec8fb49 Mon Sep 17 00:00:00 2001
+From: Spionkiller01 <Spionkiller01@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 02:06:37 +0100
+Subject: [PATCH] Arbitration: the handover, a request goes to the Echo that
+ heard it better a little later
+
+An Echo that waits for nobody (arb.c "Rivals") answers at once.  Now and then the talker stood at the other one, whose
+claim came 0.3 s later: the wrong Echo went on with the request.  Now it drops its run and tells the better one, which
+starts from its ring at the wake word's end, without the word for Home Assistant (its duplicate check).  The run is
+dropped before the other is told: never two for one request.  Beacons say who can (F_TAKE); the others are left alone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/hassmic/arb.c                     |  45 ++++++++--
+ src/hassmic/arb.h                     |   6 ++
+ src/hassmic/core.h                    |   1 +
+ src/hassmic/main.c                    | 108 +++++++++++++++++++++++-
+ src/hassmic/proto_esphome.c           |   3 +
+ tests/fake_ha_arbitration_handover.py | 115 ++++++++++++++++++++++++++
+ 6 files changed, 271 insertions(+), 7 deletions(-)
+ create mode 100644 tests/fake_ha_arbitration_handover.py
+
+diff --git a/src/hassmic/arb.c b/src/hassmic/arb.c
+index 7392ce8..6717f98 100644
+--- a/src/hassmic/arb.c
++++ b/src/hassmic/arb.c
+@@ -222,7 +222,16 @@ enum { T_BEACON = 1, T_CLAIM = 4, T_PAIR = 5, T_GIVE = 6, T_MSG = 7 };   /* olde
+ /* the beacon's flags byte.  F_HELLO: sent in the first beacons after a start or a join, when the sender counts nobody
+  * yet; every member answers at once.  Without it a restarted Echo, which the others still count for minutes
+  * (PEER_TTL_MS), would see none of them until their next beacon, up to BEACON_MAX_MS later.  Older builds ignore it */
+-enum { F_QUIET = 1, F_KIOSK = 2, F_HELLO = 4 };
++enum { F_QUIET = 1, F_KIOSK = 2, F_HELLO = 4, F_TAKE = 8 };      /* F_TAKE: takes a request over (below) */
++
++/* crumpet patch 0006: the handover.  An Echo that waits for nobody (Rivals, above) answers at once, and now and then the
++ * wrong one does: the talker stood at the other, whose claim came 0.3 s later (2026-12-28: 13.6 dB answered, 20.9 dB
++ * did not).  Such a claim, HAND_MS after ours at most and HAND_MARGIN better, has the first Echo drop its run and tell
++ * the better one to take the request (main.c hand_over, take_over), which has all that was said in its ring.  Only
++ * between two Echos in no conversation (priority 0), and only to one whose beacons say F_TAKE: any other would leave
++ * the request to nobody */
++#define HAND_MS     1000
++#define HAND_MARGIN 200         /* dB x 100: for less it is not worth the change */
+ 
+ #define KIOSK_PORT    2330      /* Kiosk Satellite's, fixed (HASSMIC_KIOSK_PORT: tests) */
+ #define KIOSK_KEEP_MS 2000      /* their claims kept this long: copies within it are the same claim */
+@@ -244,7 +253,7 @@ static long long started, beacon_at, answer_at, beacon_gap, hello_until;
+ static int reported_peers = -1;
+ static atomic_int notify;
+ 
+-static struct peer { uint8_t id[8]; uint64_t ctr; long long seen; char node[NLEN]; uint32_t ip; int quiet, kiosk; } peers[NPEER];   /* node, ip, quiet (no rounds), kiosk: from its beacons */
++static struct peer { uint8_t id[8]; uint64_t ctr; long long seen; char node[NLEN]; uint32_t ip; int quiet, kiosk, take; } peers[NPEER];   /* node, ip, quiet (no rounds), kiosk, take (F_TAKE): from its beacons */
+ static struct claim { uint8_t id[8], kw[8]; int score, prio, won; long long at; } claims[NCLAIM];
+ static unsigned claim_next;
+ static struct cand {                                    /* Echos outside our network */
+@@ -277,6 +286,7 @@ static uint8_t give_pkt[5 + 32 + 8 + BLOB];
+ static struct {
+     uint8_t kw[8], cl[NPEER][8]; int score, prio, kiosk, open, decided, won, dirty, ngot, nwant, nheard, ncl; long long at, due;
+     uint8_t got[NPEER][8]; unsigned slot[NPEER]; long long when[NPEER];
++    int handed, by; uint8_t to[8];      /* the handover: 1 due, 2 done (once a round); by how much, to whom */
+     uint8_t want[NPEER][8], heard[NPEER][8]; int waits[NPEER], hs[NPEER], hp[NPEER], hw[NPEER]; long long hat[NPEER];
+ } round_;
+ /* Rivals (above): o[] a ring, next ever taken, n kept; d = their score - ours, or D_* */
+@@ -663,7 +673,7 @@ static void beacon(int answer)                          /* answer: to another's
+     if (in_net) {
+         /* kiosk: takes part, the other way (an Echo with arbitration off is just quiet, whatever its mode) */
+         uint8_t f = (uint8_t)((!arbitrate || mode == ARB_KIOSK ? F_QUIET : 0) | (arbitrate && mode == ARB_KIOSK ? F_KIOSK : 0)
+-                              | (!answer && now_ms() < hello_until ? F_HELLO : 0));
++                              | (!answer && now_ms() < hello_until ? F_HELLO : 0) | F_TAKE);
+         put64(&b, next_ctr()); if (f) put(&b, &f, 1);
+         tag(&b);
+     }
+@@ -787,7 +797,7 @@ static void on_packet(const uint8_t *p, size_t n, long long now, uint32_t ip)
+              * answer, or it would not count us until our next beacon.  Not rate limited: only a holder of K gets here, once
+              * per fresh counter */
+             int f = fresh(pub, c, now);
+-            if (f) { struct peer *pp = peer(pub); snprintf(pp->node, NLEN, "%s", nd); pp->ip = ip; pp->quiet = flags & F_QUIET; pp->kiosk = !!(flags & F_KIOSK); }
++            if (f) { struct peer *pp = peer(pub); snprintf(pp->node, NLEN, "%s", nd); pp->ip = ip; pp->quiet = flags & F_QUIET; pp->kiosk = !!(flags & F_KIOSK); pp->take = !!(flags & F_TAKE); }
+             if (f && (!known || (flags & F_HELLO))) beacon(1);
+             return;
+         }
+@@ -851,6 +861,10 @@ static void on_packet(const uint8_t *p, size_t n, long long now, uint32_t ip)
+         if (round_.open && !memcmp(kw, round_.kw, 8) && d <= MEASURE_MS) {
+             heard(id, now, k->score, k->prio, k->won);
+             if (!k->won) sample(id, d, now);
++            if (round_.decided && round_.won && !round_.handed && d <= HAND_MS && !k->prio && !round_.prio && k->score >= round_.score + HAND_MARGIN)
++                for (int i = 0; i < NPEER; i++) if (peers[i].take && !peers[i].quiet && !memcmp(peers[i].id, id, 8) && ago(peers[i].seen, now, PEER_TTL_MS)) {
++                    round_.handed = 1; round_.by = k->score - round_.score; memcpy(round_.to, id, 8);
++                }
+             snprintf(late, sizeof late, ", %+lld ms%s", d, round_.decided ? ", after the decision" : "");
+         }
+         LOGT(LOG_ARBITRATION, "arbitration: %02x%02x%02x%02x %s, score %d%s%s\n", id[0], id[1], id[2], id[3], k->won ? "answers" : "heard it",
+@@ -1254,7 +1268,7 @@ long long arb_claim(const char *keyword, int score, int prio)
+         }
+     if (round_.open) rivals_take((round_.at + now) / 2);
+     crypto_blake2b(round_.kw, 8, low, n);
+-    round_.kiosk = mode == ARB_KIOSK; round_.at = now; round_.open = round_.decided = round_.won = round_.ngot = round_.ncl = 0;
++    round_.kiosk = mode == ARB_KIOSK; round_.at = now; round_.open = round_.decided = round_.won = round_.ngot = round_.ncl = round_.handed = 0;
+     if (round_.kiosk) {
+         due = kiosk_claim(keyword, score, now);
+         snprintf(why, sizeof why, "%s", due ? " (Kiosk Satellite mode)" : !arbitrate ? ", arbitration off" : ", kiosk port not open");
+@@ -1321,6 +1335,27 @@ int arb_decide(void)
+     return win;
+ }
+ 
++int arb_outbid(unsigned char to[8], char *nd, size_t cap, unsigned char word[8], int *by)
++{
++    int r = 0;
++    pthread_mutex_lock(&lk);
++    if (round_.handed == 1 && !round_.kiosk) {
++        r = 1; round_.handed = 2; *by = round_.by;
++        memcpy(to, round_.to, 8); memcpy(word, round_.kw, 8); snprintf(nd, cap, "another Echo");
++        for (int i = 0; i < NPEER; i++) if (peers[i].node[0] && !memcmp(peers[i].id, to, 8)) snprintf(nd, cap, "%s", peers[i].node);
++    }
++    pthread_mutex_unlock(&lk);
++    return r;
++}
++
++int arb_round_is(const unsigned char word[8], int ms)
++{
++    pthread_mutex_lock(&lk);
++    int r = !round_.kiosk && ago(round_.at, now_ms(), ms) && !memcmp(word, round_.kw, 8);
++    pthread_mutex_unlock(&lk);
++    return r;
++}
++
+ int arb_arbitrate(int set)
+ {
+     pthread_mutex_lock(&lk);
+diff --git a/src/hassmic/arb.h b/src/hassmic/arb.h
+index f483854..e303626 100644
+--- a/src/hassmic/arb.h
++++ b/src/hassmic/arb.h
+@@ -77,4 +77,10 @@ int       arb_settled(void);
+ /* 1: that member claimed in our last round (ARB_HASSMIC; "heard it" or "answers"), kept until the next one: it heard
+  * the talker too.  duck.c takes the duck's "on" from those only.  Any lock but arb's */
+ int       arb_round_claimed(const unsigned char id[8]);
++/* crumpet patch 0006, the handover.  arb_outbid: 1 once in a round this Echo answered, when a member's claim came after
++ * the decision and was clearly better (arb.c HAND_*), from an Echo that can take the request over: its id and node, the
++ * round's word (its hash as claims carry it) and by how much, dB x 100.  arb_round_is: our last round was about this
++ * word and began less than ms ago.  Any lock but arb's */
++int       arb_outbid(unsigned char to[8], char *node, size_t cap, unsigned char word[8], int *by);
++int       arb_round_is(const unsigned char word[8], int ms);
+ #endif
+diff --git a/src/hassmic/core.h b/src/hassmic/core.h
+index b005047..1c5f06d 100644
+--- a/src/hassmic/core.h
++++ b/src/hassmic/core.h
+@@ -182,6 +182,7 @@ int  core_wake_active(int *list);                /* the active ones' indexes, th
+ int  core_wake_set(const int *list, int n);      /* these active (duplicates and bad indexes dropped, at most 2): -1 if
+                                                     none is left (nothing changes) */
+ int  core_wake_max(void);                        /* how many may listen at once */
++int core_run_handed(void);                       /* lock held: the run being started was another Echo's (main.c take_over) */
+ const char *core_wake_phrase(void);              /* the name of the one that started the run (the button: the first) */
+ const char *core_wake_id(void);                  /* its model id ("" when no wake word heard yet); lock held */
+ /* The engine (lock held): Amazon's (the model's own), microWakeWord (models in state/mww, mww.h), or Home Assistant's
+diff --git a/src/hassmic/main.c b/src/hassmic/main.c
+index 7e1018b..f7b9ca8 100644
+--- a/src/hassmic/main.c
++++ b/src/hassmic/main.c
+@@ -1041,6 +1041,8 @@ static uint64_t run_end;         /* under lock: where this run's own wake word e
+  * a reply or media Home Assistant plays here too (the echo canceller takes most of that out, not all), which
+  * docs/SECURITY.md says */
+ static int run_source;
++static int run_handed;           /* under lock, crumpet patch 0006: the run being started was another Echo's (take_over) */
++int core_run_handed(void) { return run_handed; }
+ /* under lock: setting answer_by_voice (off): "<wake word>, answer" answers a ringing Drop In or plugin's call too */
+ static int answer_voice;
+ /* Lock held.  heard_ms: when the engine last reported the wake word (on_wake; SIGUSR1 on the PC), stop_ms its last
+@@ -1176,7 +1178,7 @@ static void pipeline_start(uint64_t from, int source)
+     /* the word too: the setting, or Home Assistant asked for it (ESPHome's WAKE_WORD_AUDIO: its wake word check).  Its
+      * length goes in the start only when asked: aioesphomeapi hands it on only to a subscriber with that flag, and
+      * the setting alone streams as it always did (the lead-in first, the word in the transcript) */
+-    int wanted = proto->wake_audio_wanted && proto->wake_audio_wanted();
++    int wanted = !run_handed && proto->wake_audio_wanted && proto->wake_audio_wanted();
+     replay_whole = (wake_in_request || wanted) && from && from == kw_end && kw_begin < kw_end;
+     /* Home Assistant's wake word check (issue #393): it asks for the word only where its Voice Support app verifies
+      * every active wake word (esphome/assist_satellite.py _wake_word_audio_wanted), and the app answers with where the
+@@ -2874,6 +2876,105 @@ static void answer(uint64_t from, int round)        /* capture thread: act on th
+     if (!atomic_load(&streaming)) afe_done();          /* it stopped a ring, or cut a reply: the pipeline's end follows */
+ }
+ 
++/* crumpet patch 0006: the handover (arb.c HAND_*).  This Echo answered at once, and a clearly better claim came right
++ * after.  Its run is dropped first, then the other Echo is told to take the request, again and again until it says it
++ * did (Wi-Fi drops broadcasts): never two runs for one request, or a light would be switched twice.  The other one starts
++ * from its ring, at the wake word's end: nothing said meanwhile is lost.  Not once the run is past listening, not after
++ * the pause sound (the talker has had his answer here), not for a second wake word: the run there starts without the
++ * word (proto_esphome.c start_run), which Home Assistant gives to the first word's assistant */
++enum { M_TAKE = 0x71, M_TOOK = 0x72 };              /* to one member, 9 bytes: the kind, the word (Drop In's have 44 at least) */
++#define HAND_TELL_MS  800                           /* told this long without an answer: the request is lost, the error ring */
++#define HAND_EVERY_MS 60
++#define TAKE_MS       2500                          /* a request is taken this long after our own claim for its word */
++static struct { uint8_t to[8], msg[9]; char node[64]; long long until, next; } hand;      /* capture thread */
++/* under lock, from arb's thread for the capture thread */
++static struct { uint8_t by[8], word[8]; char node[64]; int due; } take;
++static uint8_t took_by[8]; static int took;
++
++static int hand_message(const unsigned char from[8], const char *node, const unsigned char *p, size_t n)     /* arb's thread; 1: ours */
++{
++    if (n != 9 || (p[0] != M_TAKE && p[0] != M_TOOK)) return 0;
++    pthread_mutex_lock(&core_lock);
++    if (p[0] == M_TOOK) { memcpy(took_by, from, 8); took = 1; }
++    else { memcpy(take.by, from, 8); memcpy(take.word, p + 1, 8); snprintf(take.node, sizeof take.node, "%s", node[0] ? node : "another Echo"); take.due = 1; }
++    pthread_mutex_unlock(&core_lock);
++    return 1;
++}
++
++static void hand_over(void)                         /* capture thread, every block */
++{
++    uint8_t to[8], word[8]; char node[64]; int by, ok = 0;
++    long long now = mono_ms();
++    if (hand.until) {
++        pthread_mutex_lock(&core_lock);
++        int done = took && !memcmp(took_by, hand.to, 8);
++        if (done) { LOGT(LOG_ARBITRATION, "arbitration: %s took the request over\n", hand.node); hand.until = 0; }
++        else if (now >= hand.until) {
++            fprintf(stderr, "arbitration: %s did not take the request over, it is lost\n", hand.node); hand.until = 0;
++            if (error_shows()) led("-s", "anim_start_error_short");
++        }
++        pthread_mutex_unlock(&core_lock);
++        if (hand.until && now >= hand.next) { arb_tell(hand.to, hand.msg, sizeof hand.msg); hand.next = now + HAND_EVERY_MS; }
++    }
++    if (!arb_outbid(to, node, sizeof node, word, &by) || arb_due || score_due) return;
++    pthread_mutex_lock(&core_lock);
++    if (state == LISTENING && core_local_wake && atomic_load(&streaming) && connected && proto->cancel && !barge_in && !wake_auto_quiet
++        && run_source == PLUGIN_REQ_WAKE_WORD && arb_from && run_end == arb_from && kw_slot == 0) {
++        ok = 1;
++        wake_sound_drop();
++        wake_told_run("answered_elsewhere");
++        quiet_cancel();
++        took = 0;
++    }
++    pthread_mutex_unlock(&core_lock);
++    LOGT(LOG_ARBITRATION, "arbitration: %s heard it %.1f dB better, a little later: %s\n", node, by / 100.0,
++         ok ? "the request goes there" : "too late to hand the request over");
++    if (!ok) return;
++    memcpy(hand.to, to, 8); snprintf(hand.node, sizeof hand.node, "%s", node);
++    hand.msg[0] = M_TAKE; memcpy(hand.msg + 1, word, 8);
++    arb_tell(hand.to, hand.msg, sizeof hand.msg);
++    hand.until = now + HAND_TELL_MS; hand.next = now + HAND_EVERY_MS;
++    ble_quiet(1000);                                /* its answer is a broadcast too (claim) */
++    duck_round(now);                                /* as after a round we lost: the music stays down for the other one */
++}
++
++static void take_over(void)                         /* capture thread, every block */
++{
++    static uint64_t last; static uint8_t last_by[8]; static int last_ok;      /* the one answered last: told again, it is answered again */
++    uint8_t by[8], word[8]; char node[64]; const char *what = "taken over";
++    pthread_mutex_lock(&core_lock);
++    int due = take.due; take.due = 0;
++    memcpy(by, take.by, 8); memcpy(word, take.word, 8); snprintf(node, sizeof node, "%s", take.node);
++    pthread_mutex_unlock(&core_lock);
++    if (!due || score_due || !arb_from || !arb_round_is(word, TAKE_MS)) return;
++    if (last != arb_from || memcmp(last_by, by, 8)) {
++        last = arb_from; memcpy(last_by, by, 8);
++        arb_due = 0;                                /* our round still ran ("answers" lost): decided by this */
++        pthread_mutex_lock(&core_lock);
++        int own = state != IDLE && run_source == PLUGIN_REQ_WAKE_WORD && run_end == arb_from;
++        last_ok = connected && satellite_running && core_local_wake && !core_muted() && !atomic_load(&alarm_on) && call_was == CALL_IDLE && (own || state == IDLE);
++        if (!last_ok) what = "not taken, busy or muted here";
++        else if (stopped_now()) what = "its \"stop\" came, nothing started";
++        else if (own && state != LISTENING) what = "answered here already";
++        else {
++            /* both answered: Home Assistant takes one run per word, maybe not ours, and its refusal may still be on
++             * the way.  Ours starts again without the word, which it does not refuse */
++            if (own && proto->cancel) { wake_sound_drop(); quiet_cancel(); }
++            if (state == IDLE) {
++                run_handed = 1;
++                wake_sound_word();
++                pipeline_start(arb_from, PLUGIN_REQ_WAKE_WORD);
++                run_handed = 0;
++            }
++        }
++        wake_ring_clear();
++        pthread_mutex_unlock(&core_lock);
++        if (last_ok) duck_won(1);
++        LOGT(LOG_ARBITRATION, "arbitration: the request %s answered first: %s\n", node, what);
++    }
++    if (last_ok) { uint8_t m[9] = { M_TOOK }; memcpy(m + 1, word, 8); arb_tell(by, m, sizeof m); }
++}
++
+ static void claim(const char *kw, int score, int prio, uint64_t end)   /* capture thread */
+ {
+     /* The other Echos' claims are Wi-Fi broadcasts, and the BLE scan's share of the antenna loses them (ble.c): no
+@@ -2884,6 +2985,7 @@ static void claim(const char *kw, int score, int prio, uint64_t end)   /* captur
+      * mode.  The score is a signal to noise ratio (100 = 1 dB): an Echo in a quiet room next door beats the one the
+      * talker stands at, which hears him 15-20 dB louder but over more noise.  The claim carries the offset, so the
+      * other Echos compare against it without a change of their own */
++    hand.until = 0;                                 /* the word before this one: its request is over */
+     int off = arb_mode(-1) == ARB_HASSMIC ? arb_offset(INT_MIN) : 0;      /* (arb.c adds it in the other mode) */
+     if (off) { score += off * 100; LOGT(LOG_ARBITRATION, "arbitration: offset %+d dB, score %d\n", off, score); }
+     long long due = arb_claim(kw, score, prio), w = due ? due - mono_ms() : 0;
+@@ -3117,7 +3219,7 @@ static int arb_scan(const char *tag_id)
+ static void arb_message(const unsigned char from[8], const char *node, unsigned ip, const unsigned char *p, size_t n, int all)
+ {
+     if (all) { duck_message(from, node, p, n); ringstop_message(from, node, p, n); pf_message(from, node, ip, p, n); }
+-    else dropin_message(from, node, ip, p, n);
++    else if (!hand_message(from, node, p, n)) dropin_message(from, node, ip, p, n);
+ }
+ 
+ /* Arbitration pairing (Volume up + Volume down): a tap when it starts, the Bluetooth sounds for joined or not */
+@@ -4999,6 +5101,8 @@ static void *capture_thread(void *arg)
+                 pthread_mutex_unlock(&core_lock);
+             }
+         }
++        hand_over();
++        take_over();
+ 
+         pthread_mutex_lock(&core_lock);
+         if ((state == LISTENING || state == THINKING) && time(NULL) - state_since > PIPELINE_TIMEOUT) {
+diff --git a/src/hassmic/proto_esphome.c b/src/hassmic/proto_esphome.c
+index a9d2355..99deb4d 100644
+--- a/src/hassmic/proto_esphome.c
++++ b/src/hassmic/proto_esphome.c
+@@ -1898,6 +1898,9 @@ static void start_run(unsigned audio_bytes, const char *phrase, const char *id)
+     /* the wake word heard: Home Assistant's duplicate check keys on it, and it runs the assistant of the select showing
+      * it ("Wake word 2" -> "Assistant 2") */
+     if (!phrase) phrase = core_wake_phrase();
++    /* crumpet patch 0006: a request taken over from another Echo starts without the word: that Echo
++     * told it to Home Assistant less than 2 s ago, whose duplicate check would refuse it here */
++    if (core_run_handed()) phrase = "";
+     if (core_local_wake && *phrase) pb_str(&b, 5, phrase);
+     /* the run opens on the wake word (main.c replay_whole): which one (6) and its bytes (7).  Home Assistant 2026.12
+      * leaves those out of speech to text and its VAD and accepts the wake word by them (a WAKE_WORD_END follows);
+diff --git a/tests/fake_ha_arbitration_handover.py b/tests/fake_ha_arbitration_handover.py
+new file mode 100644
+index 0000000..9361827
+--- /dev/null
++++ b/tests/fake_ha_arbitration_handover.py
+@@ -0,0 +1,115 @@
++#!/usr/bin/env python3
++"""Wake word arbitration (tests/arbecho.py): the handover (crumpet patch 0006).  The kitchen Echo decides after 100 ms
++and answers; the study's claim comes later and better: the kitchen drops its run, the study takes the request, with what
++was said since the wake word, and never do both have one.  Then a third member played here with the network's key: one
++that cannot take a request, one that does not answer, claims that are too late, too close, or in a conversation, and a
++request handed to the study by it."""
++import asyncio, base64, hashlib, os, socket, struct, time
++from aioesphomeapi import APIClient
++from arbecho import ARB, BCAST, LEAD_IN, Echo, HA, check, until, start, run
++
++# the wake word each run came with, beside arbecho's starts (kept here: nothing shared is changed for it)
++subscribe = APIClient.subscribe_voice_assistant
++def with_phrases(cli, *, handle_start, **kw):
++    async def start_(conv, flags, settings, phrase, *more):
++        e = next(e for e in (a, b) if e.cli is cli); e.phrases.append(phrase)
++        return await handle_start(conv, flags, settings, phrase, *more)
++    return subscribe(cli, handle_start=start_, **kw)
++APIClient.subscribe_voice_assistant = with_phrases
++
++NET = (7, os.urandom(32))
++a, b = Echo("Echo Kitchen", 16981, 500, net=NET), Echo("Echo Study", 16982, 900, net=NET)
++
++a.phrases, b.phrases = [], []
++
++async def main():
++    ha = HA([a, b])
++    await start((a, b), ha)
++    for e in (a, b): e.page.set(arbitration_window_auto="off", arbitration_window=100)
++    check(await until(lambda: a.st("arbitration_peers") == 1 and b.st("arbitration_peers") == 1, 5), "two Echos in one network")
++    async def settle():
++        for e in (a, b): e.end_pipeline()
++        await asyncio.sleep(3)                          # past TAKE_MS and the rounds' sampling
++        for e in (a, b): e.starts.clear(); e.stops.clear(); e.phrases.clear()
++
++    # the study hears it 0.3 s later and 4 dB better
++    a.wake(); await asyncio.sleep(0.3); b.wake()
++    await until(lambda: b.starts, 2); await asyncio.sleep(1.2)
++    check(len(a.starts) == 1 and len(b.starts) == 1, f"the kitchen answers at once, then the study: {len(a.starts)} / {len(b.starts)}")
++    check(len(a.stops) == 1 and a.stops[0][1] and b.starts and a.stops[0][0] <= b.starts[0] + 0.005,
++          f"the kitchen's run is aborted before the study's starts: {(b.starts[0] - a.stops[0][0]) * 1000 if a.stops and b.starts else -1:.0f} ms")
++    check(b.starts and a.starts and b.starts[0] - a.starts[0] < 0.6, f"the change took {b.starts[0] - a.starts[0] if b.starts and a.starts else -1:.2f} s after the first answer")
++    check(a.phrases == ["Alexa"] and len(b.phrases) == 1 and not b.phrases[0],
++          f"the study's run without the wake word (Home Assistant's duplicate check): {a.phrases} / {b.phrases}")
++    check(not b.stops and "4.0 dB better, a little later: the request goes there" in a.text() and "took the request over" in a.text()
++          and "answered first: taken over" in b.text(), "both logs say so, the study's run goes on")
++    ahead = sum(b.chunks[:b.chunks.index(1600)]) - LEAD_IN if 1600 in b.chunks else None
++    check(ahead is not None and ahead >= 4096, f"the study sends what was said since the wake word: {ahead} bytes ahead of the live stream")
++    await settle()
++
++    # the other way round: the first is the better one, nothing changes
++    b.wake(); await asyncio.sleep(0.3); a.wake(); await asyncio.sleep(1.5)
++    check(len(b.starts) == 1 and not a.starts and not b.stops, f"the first is the better one: it goes on: {len(a.starts)} / {len(b.starts)}")
++    await settle()
++
++    # a third member, played here
++    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
++    sn = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); sn.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++    sn.bind(("", ARB)); sn.setblocking(False)
++    nid, k64 = a.net().split(); key = base64.b64decode(k64); nb8 = struct.pack("<Q", int(nid, 16))
++    mac = hashlib.blake2b(b"hassmic arbitration mac", key=key, digest_size=32).digest()
++    fpub = os.urandom(32); fid = fpub[:8]; ctr = [1 << 40]; kw = hashlib.blake2b(b"alexa", digest_size=8).digest()
++    apk, bpk = a.pub()[:8], b.pub()[:8]
++    def fctr(): ctr[0] += 1; return struct.pack("<Q", ctr[0])
++    def send(p): tx.sendto(p + hashlib.blake2b(p, key=mac, digest_size=16).digest(), (BCAST, ARB))
++    def beacon(flags): send(b"HMA1\x01" + fpub + nb8 + b"\x0becho-hallwa" + fctr() + flags)
++    def claim(score, prio=0): send(b"HMA1\x04" + nb8 + fid + fctr() + kw + struct.pack("<iBB", score, prio, 0))
++    def tell(to, kind): send(b"HMA1\x07" + nb8 + fid + to + fctr() + b"\x09" + bytes([kind]) + kw)
++    def drain():
++        got = []
++        while True:
++            try: got.append(sn.recv(512))
++            except BlockingIOError: return got
++    def told(got, kind): return [p for p in got if p[4] == 7 and p[21:29] == fid and p[38] == kind]
++    # only the kitchen hears it from here on, unless said otherwise
++    async def late(score, flags=b"\x08", prio=0, wait=0.3, answer=False):
++        beacon(flags); await asyncio.sleep(0.3); drain(); mark = len(a.text())
++        a.wake(); await asyncio.sleep(wait); claim(score, prio); got = []; t0 = time.monotonic(); said = False
++        while time.monotonic() - t0 < 1.4:
++            got += drain()
++            if answer and not said and told(got, 0x71): tell(apk, 0x72); said = True
++            await asyncio.sleep(0.01)
++        r = len(a.starts), len(a.stops), len(told(got, 0x71)), a.text()[mark:]
++        await settle(); return r
++
++    s, e, n, log = await late(900, answer=True)
++    check((s, e) == (1, 1) and 1 <= n <= 4 and "took the request over" in log, f"told until it answers: {s} run, {e} aborted, told {n} times")
++    s, e, n, log = await late(900)
++    check((s, e) == (1, 1) and 8 <= n <= 16 and "did not take the request over, it is lost" in log, f"no answer: told for 0.8 s, then the log says so, no second run: {s}, {e}, {n}")
++    for what, kws in (("an Echo without this patch", dict(flags=b"")), ("1.9 dB better", dict(score=690)), ("in a conversation", dict(prio=2)),
++                      ("1.2 s late", dict(wait=1.2))):
++        s, e, n, log = await late(**{"score": 900, **kws})
++        check((s, e, n) == (1, 0, 0), f"{what}: the kitchen keeps the request: {s} run, {e} aborted, told {n} times")
++
++    # the request handed to the study, which lost its round to the hallway's "answers"
++    async def give(before=None, heard=True):
++        beacon(b"\x08"); await asyncio.sleep(0.3); drain()
++        if heard:
++            send(b"HMA1\x04" + nb8 + fid + fctr() + kw + struct.pack("<iBB", 100, 0, 1))
++            await asyncio.sleep(0.1); b.wake(); await asyncio.sleep(0.4)
++        n = len(b.starts)
++        for _ in range(3): tell(bpk, 0x71); await asyncio.sleep(0.12)
++        await asyncio.sleep(0.4); return n, len(b.starts), len(told(drain(), 0x72))
++    n0, n1, acks = await give()
++    check((n0, n1) == (0, 1) and acks >= 2, f"told three times: one run, each time answered: {n0} -> {n1}, {acks} answers")
++    await settle()
++    n0, n1, acks = await give(heard=False)
++    check((n0, n1, acks) == (0, 0, 0), f"told without a wake word of its own: nothing starts, no microphone opened: {n1} runs, {acks} answers")
++    await settle()
++
++    # both answered (the study's claim lost on the way): its run starts again without the word
++    b.wake(); await until(lambda: b.starts, 2); tell(bpk, 0x71); await asyncio.sleep(0.8)
++    check(len(b.starts) == 2 and len(b.stops) == 1 and not b.phrases[1], f"both answered: the study's run once more, without the word: {b.phrases}")
++    sn.close()
++
++run(main, (a, b))
+-- 
+2.43.0
+
