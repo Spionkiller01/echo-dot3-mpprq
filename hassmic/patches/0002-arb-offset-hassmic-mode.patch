@@ -28,7 +28,7 @@ index d9e1038..bd55a4e 100644
 +     * mode.  The score is a signal to noise ratio (100 = 1 dB): an Echo in a quiet room next door beats the one the
 +     * talker stands at, which hears him 15-20 dB louder but over more noise.  The claim carries the offset, so the
 +     * other Echos compare against it without a change of their own */
-+    int off = arb_offset(INT_MIN);
++    int off = arb_mode(-1) == ARB_HASSMIC ? arb_offset(INT_MIN) : 0;      /* (arb.c adds it in the other mode) */
 +    if (off) { score += off * 100; LOGT(LOG_ARBITRATION, "arbitration: offset %+d dB, score %d\n", off, score); }
      long long due = arb_claim(kw, score, prio), w = due ? due - mono_ms() : 0;
      ble_quiet(w + 500 > 1000 ? (int)w + 500 : 1000);
