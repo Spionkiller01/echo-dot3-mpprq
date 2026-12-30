@@ -1,4 +1,4 @@
-From 75f3bb23a4cfc2c9bdbc0f8a06651bf5a38a60d8 Mon Sep 17 00:00:00 2001
+From 59868f4ba0c3dfa0e1d8921aa829d5de57c3b345 Mon Sep 17 00:00:00 2001
 From: Spionkiller01 <Spionkiller01@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 18:26:10 +0100
 Subject: [PATCH] Sounds: a wake sound of one's own for the pause after the
@@ -9,17 +9,17 @@ A sound of its own on the Sounds card, "Wake sound after a pause" (id wake_pause
  src/hassmic/main.c          | 19 +++++++-----
  src/hassmic/sounds.c        |  9 ++++--
  src/hassmic/sounds.h        |  6 ++--
- tests/fake_ha_wake_sound.py | 58 +++++++++++++++++++++++++++++++++++++
+ tests/fake_ha_wake_sound.py | 60 +++++++++++++++++++++++++++++++++++++
  tests/fake_web_sounds.py    | 27 ++++++++++++++---
- tests/unit/sounds_test.c    | 28 ++++++++++++++++--
- web/app.js                  | 13 +++++----
- 7 files changed, 136 insertions(+), 24 deletions(-)
+ tests/unit/sounds_test.c    | 28 +++++++++++++++--
+ web/app.js                  | 13 ++++----
+ 7 files changed, 138 insertions(+), 24 deletions(-)
 
 diff --git a/src/hassmic/main.c b/src/hassmic/main.c
-index d9e1038..0106375 100644
+index d83a144..a4329bc 100644
 --- a/src/hassmic/main.c
 +++ b/src/hassmic/main.c
-@@ -106,7 +106,7 @@ static atomic_int sounds_pending;
+@@ -108,7 +108,7 @@ static atomic_int sounds_pending;
  static void sound_queue(enum sound s) { atomic_fetch_or(&sounds_pending, 1 << s); }                          /* played by the earcon thread */
  /* The sounds with a switch.  Not Identify or Drop In's: the one was asked for, the others say a microphone is open to
   * someone else; nor what only borrows a Bluetooth sound (web_approved, improv_authorized, arb_paired): those call sound_queue */
@@ -28,7 +28,7 @@ index d9e1038..0106375 100644
  /* Setting wake_sound: off, on, or auto (issue #313): a wake word's run starts without the sound, which plays only when
   * nothing is said within the wait after the word (wakeauto.h).  The button's sound, a follow-up's and a barge-in by
   * the button play as with "on": only a wake word has a word to go straight on from */
-@@ -127,7 +127,7 @@ static void wake_sound_word(void)                   /* lock held: a wake word's
+@@ -129,7 +129,7 @@ static void wake_sound_word(void)                   /* lock held: a wake word's
  }
  static void wake_sound_drop(void)                   /* lock held: what the wake word's sound was for is over */
  {
@@ -37,7 +37,7 @@ index d9e1038..0106375 100644
      wake_auto.state = WAKEAUTO_OFF; wake_auto_armed = wake_auto_next = 0; wake_auto_quiet = 0;
  }
  
-@@ -1403,8 +1403,9 @@ void core_identify(void)
+@@ -1407,8 +1407,9 @@ void core_identify(void)
      fprintf(stderr, "identify: rainbow for %d s\n", IDENTIFY_MS / 1000);
  }
  
@@ -49,7 +49,7 @@ index d9e1038..0106375 100644
  
  int core_dnd(int set)
  {
-@@ -2279,8 +2280,10 @@ static void send_out(const int16_t *pcm, size_t n, int sound)
+@@ -2396,8 +2397,10 @@ static void send_out(const int16_t *pcm, size_t n, int sound)
      case WAKEAUTO_PAUSE:
          /* the run listens on (Home Assistant waits 15 s for speech to begin): the sound now, in the pause */
          if (use_earcon == WAKE_SOUND_AUTO && state == LISTENING) {
@@ -62,7 +62,7 @@ index d9e1038..0106375 100644
              wake_auto_quiet = 1;
          }
          break;
-@@ -3595,8 +3598,8 @@ static void *earcon_thread(void *arg)
+@@ -3722,8 +3725,8 @@ static void *earcon_thread(void *arg)
      static short tone[N], beep[N];
      static const char *const snd_names[SND_COUNT] = { "wake", "touch", "mics off", "mics on", "volume", "bluetooth connected",
                                                                  "bluetooth disconnected", "identify", "drop in", "call connected",
@@ -147,11 +147,11 @@ index 0684908..5c4f282 100644
  int sound_by_id(const char *id);            /* -1: no such replaceable sound */
  unsigned sound_own_secs(enum sound s);      /* how long one may be */
 diff --git a/tests/fake_ha_wake_sound.py b/tests/fake_ha_wake_sound.py
-index 7d9b59f..49c2bb6 100644
+index ff4a81d..992f676 100644
 --- a/tests/fake_ha_wake_sound.py
 +++ b/tests/fake_ha_wake_sound.py
-@@ -105,6 +105,64 @@ async def main(e):
-         await sync(c); await asyncio.sleep(0.3 + random.random() * 2)        # somewhere else in the loop next time
+@@ -117,6 +117,66 @@ async def main(e):
+         await sync(c)
      check(seen == {"speech", "pause"}, f"both seen: {sorted(seen)}")
  
 +    # one's own for that pause alone (state/sounds/wake_pause.wav, sounds.c "wake_pause"): uploaded, the pause plays IT
@@ -165,8 +165,9 @@ index 7d9b59f..49c2bb6 100644
 +    OWN_MARK = "sound: wake sound after a pause"            # the earcon thread names every sound it plays (main.c snd_names)
 +    check(e.page.call("POST", "/api/sound/wake_pause", own_pause_wav())[0] == 200, "a pause sound of one's own uploaded")
 +    done = False
-+    for attempt in range(12):
++    for attempt in range(6):
 +        log = e.log(); n_dec = len(re.findall(r"wake sound: (nothing said|speech followed)", log)); n_own = log.count(OWN_MARK)
++        await at(e, *QUIET)                                 # the word where nobody talks: the pause comes for sure
 +        va.started.clear(); va.mic.clear(); va.stopped.clear()
 +        e.wake()
 +        try: await asyncio.wait_for(va.started.wait(), 5)
@@ -185,14 +186,15 @@ index 7d9b59f..49c2bb6 100644
 +            done = True
 +        c.send_voice_assistant_event(Ev.VOICE_ASSISTANT_STT_VAD_END, None)
 +        c.send_voice_assistant_event(Ev.VOICE_ASSISTANT_RUN_END, None)
-+        await sync(c); await asyncio.sleep(0.3 + random.random() * 2)
++        await sync(c)
 +        if done: break
 +    check(done, "the pause came again with one's own in place of the wake sound")
 +
 +    # deleted: the pause plays the wake sound once more (this PC firmware has none: its built-in blip plays)
 +    check(e.page.call("POST", "/api/sound/wake_pause", b"")[0] == 200, "the pause sound of one's own deleted")
-+    for attempt in range(10):
++    for attempt in range(4):
 +        log = e.log(); n_dec = len(re.findall(r"wake sound: (nothing said|speech followed)", log)); n_own = log.count(OWN_MARK)
++        await at(e, *QUIET)                                 # the word where nobody talks: the pause comes for sure
 +        va.started.clear(); va.mic.clear(); va.stopped.clear()
 +        e.wake()
 +        try: await asyncio.wait_for(va.started.wait(), 5)
@@ -210,11 +212,11 @@ index 7d9b59f..49c2bb6 100644
 +            break
 +        c.send_voice_assistant_event(Ev.VOICE_ASSISTANT_STT_VAD_END, None)
 +        c.send_voice_assistant_event(Ev.VOICE_ASSISTANT_RUN_END, None)
-+        await sync(c); await asyncio.sleep(0.3 + random.random() * 2)
++        await sync(c)
 +
      # On: the sound at once, as before
      e.page.set(wake_sound="on"); await until(lambda: ha.last(ws.key, SelectState) == "On")
-     # The PC's word wherever the loop is: one in the room's part has the room's level, and the sound's echo after it
+     # The word where the talker begins: one in the room's part has the room's level, and the sound's echo after it
 diff --git a/tests/fake_web_sounds.py b/tests/fake_web_sounds.py
 index bd0bd5c..ce1ac57 100644
 --- a/tests/fake_web_sounds.py
@@ -337,10 +339,10 @@ index 2fa2806..4bbd8c5 100644
      _Static_assert(sizeof names / sizeof names[0] == SND_COUNT, "a name per sound");
      for (int s = 0; s < SND_COUNT; s++) {
 diff --git a/web/app.js b/web/app.js
-index fb52ba7..be10b37 100644
+index cc6fce3..c1469ed 100644
 --- a/web/app.js
 +++ b/web/app.js
-@@ -978,6 +978,7 @@ function timerSoundBox() {
+@@ -986,6 +986,7 @@ function timerSoundBox() {
  // why).  Each Echo keeps its own: exports and copies leave them out, a factory reset deletes them
  const SOUNDS = {
    wake: ['Wake sound', 'The Echo starts listening after the wake word'],
@@ -348,7 +350,7 @@ index fb52ba7..be10b37 100644
    touch: ['Action button', 'The button starts listening'],
    mics_off: ['Microphone off', 'The mic button turns the microphones off'],
    mics_on: ['Microphone on', 'The mic button turns them back on'],
-@@ -996,6 +997,7 @@ const SOUND_SWITCH = { wake: 'wake_sound', touch: 'sound_touch', mics_off: 'soun
+@@ -1004,6 +1005,7 @@ const SOUND_SWITCH = { wake: 'wake_sound', touch: 'sound_touch', mics_off: 'soun
    bluetooth_on: 'sound_bluetooth_on', bluetooth_off: 'sound_bluetooth_off' };
  const soundSwitch = (name) => Object.values(SOUND_SWITCH).includes(name);
  const BLIP = ['wake', 'touch', 'identify'];       // main.c earcon_thread: where none is on the firmware, the short blip plays
@@ -356,7 +358,7 @@ index fb52ba7..be10b37 100644
  const sndBusy = {};
  let sndCtl = null;
  
-@@ -1032,14 +1034,15 @@ const soundUpload = (snd, file) => soundDo(snd.id, 'Converting…', async () =>
+@@ -1040,14 +1042,15 @@ const soundUpload = (snd, file) => soundDo(snd.id, 'Converting…', async () =>
  const soundDelete = async (snd) => {
    const [name] = SOUNDS[snd.id] || [snd.id];
    if (await ask({ title: `Delete your ${soundWord(name)}?`, ok: 'Delete', danger: true,
@@ -374,7 +376,7 @@ index fb52ba7..be10b37 100644
    ['Identify', 'identify'], ['Drop In', 'drop_in', 'call_on', 'call_off', 'ring_in', 'ring_out']];
  
  // The wake sound's tile: a switch as every tile has.  When it plays (always, or only after a pause) is the row of the
-@@ -1178,13 +1181,13 @@ function renderSounds() {
+@@ -1186,13 +1189,13 @@ function renderSounds() {
    for (const snd of state.sounds || []) {
      const c = sndCtl.tiles.get(snd.id), busy = sndBusy[snd.id];
      if (!c) continue;
