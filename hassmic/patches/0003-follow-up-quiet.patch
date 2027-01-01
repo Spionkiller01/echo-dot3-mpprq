@@ -16,15 +16,15 @@ Assistant as silence (after the lead in).  A wake word's run and the button's ar
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- src/hassmic/main.c | 18 ++++++++++++++++--
- 1 file changed, 16 insertions(+), 2 deletions(-)
+ src/hassmic/main.c | 20 +++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
 
 diff --git a/src/hassmic/main.c b/src/hassmic/main.c
-index 9a82e1b..721427d 100644
+index b0cf665..af354e6 100644
 --- a/src/hassmic/main.c
 +++ b/src/hassmic/main.c
-@@ -122,6 +122,12 @@ static int wake_auto_armed;                         /* under lock: this run wait
-  * 2026-12-07).  "on" never showed it: its sound falls in the run's first 800 ms (lead_in), which that VAD cannot hear.
+@@ -129,6 +129,12 @@ static int wake_auto_armed;                         /* under lock: this run wait
+  * 2.1 s after the lead-in in 8 of 12 cuts, none with the sound silenced.  Not silenced there: people may be talking over it.
   * Silence costs nothing here: the sound comes in a pause, and people speak once it has played */
  static int wake_auto_quiet;
 +/* crumpet patch 0003, under lock: samples of a follow-up's audio still to go to Home Assistant as silence.  The mixer
@@ -36,7 +36,7 @@ index 9a82e1b..721427d 100644
  static void wake_sound_word(void)                   /* lock held: a wake word's run is about to start */
  {
      if (use_earcon != WAKE_SOUND_AUTO) sound_request(SND_WAKE);
-@@ -1158,6 +1164,7 @@ static void pipeline_start(uint64_t from, int source)
+@@ -1235,6 +1241,7 @@ static void pipeline_start(uint64_t from, int source)
       * after an announcement) opened the microphone on a muted Echo, and -w remote streamed through the mute */
      int wait_auto = wake_auto_next;
      wake_auto_next = 0; wake_auto_armed = 0; wake_auto.state = WAKEAUTO_OFF; wake_auto_quiet = 0;
@@ -44,7 +44,7 @@ index 9a82e1b..721427d 100644
      if (core_muted()) { LOGT(LOG_REQUESTS, "muted: no run starts\n"); return; }
      wake_auto_armed = wait_auto;
      run_over = 0; wake_wait = 0; run_began = mono_ms();
-@@ -1808,7 +1815,9 @@ void core_pipeline_finish(void)
+@@ -1911,7 +1918,9 @@ void core_pipeline_finish(void)
          if (!barge_in && atomic_load(&retry_at)) return;
          retry_ms = 0;
          if (barge_in && barge_src == PLUGIN_REQ_WAKE_WORD) wake_sound_word();     /* a wake word cut the reply */
@@ -55,16 +55,21 @@ index 9a82e1b..721427d 100644
          uint64_t from = barge_in ? barge_from : 0;      /* what was said after the wake word while the reply was cut */
          /* no barge-in: -w remote's stream for the wake word, no request yet (core_error tells the two apart by it) */
          int source = !barge_in ? 0 : barge_src ? barge_src : PLUGIN_REQ_FOLLOW_UP;
-@@ -2380,7 +2389,7 @@ static void send_out(const int16_t *pcm, size_t n, int sound)
+@@ -2544,11 +2553,11 @@ static void send_out(const int16_t *pcm, size_t n, int sound, uint64_t at)
      static int16_t out[1024 + MICDENOISE_FRAME];
      /* -D: the reply is our own sound too.  The echo canceller leaves a trace of it that the gain would bring up to
       * speech level (up to +36 dB), and the client would answer it as the talker */
--    mic_gain.hold = sound || (core_duplex && atomic_load(&tts_on));
-+    mic_gain.hold = sound || follow_quiet || (core_duplex && atomic_load(&tts_on));
-     micend_run(&mic_end, pcm, n, mic_gain.hold);        /* the level as heard, before the gain; heard_end() acts on it */
-     switch (wakeauto_run(&wake_auto, pcm, n, mic_gain.hold)) {      /* setting wake_sound "auto" */
+-    int own = sound || (core_duplex && atomic_load(&tts_on));
++    int own = sound || follow_quiet || (core_duplex && atomic_load(&tts_on));
+     /* not in the pauses of its stream.  By when this audio was captured, not by now: behind the ring (tx_pump, noise
+      * reduction catching up) the reply's last seconds go out after it was heard, and its trace would be turned up */
+     long long heard = mono_ms() - (long long)(cap_clock() - at) * 1000 / CAP_RATE;
+-    mic_gain.hold = own && (sound || heard < atomic_load(&tts_heard_until));
++    mic_gain.hold = own && (sound || follow_quiet || heard < atomic_load(&tts_heard_until));
+     micend_run(&mic_end, pcm, n, own);                  /* the level as heard, before the gain; heard_end() acts on it */
+     switch (wakeauto_run(&wake_auto, pcm, n, own)) {    /* setting wake_sound "auto" */
      case WAKEAUTO_PAUSE:
-@@ -2408,6 +2417,11 @@ static void send_out(const int16_t *pcm, size_t n, int sound)
+@@ -2578,6 +2587,11 @@ static void send_out(const int16_t *pcm, size_t n, int sound, uint64_t at)
          if (m) {
              micgain_run(&mic_gain, src, out, m);
              if (sound && wake_auto_quiet) memset(out, 0, m * sizeof out[0]);     /* the sound "auto" played: not for HA */
@@ -77,5 +82,3 @@ index 9a82e1b..721427d 100644
              double e = 0; for (size_t i = 0; i < m; i++) e += (double)out[i] * out[i];   /* the band's listening bar */
              int db10 = e > 0 ? (int)lround(100 * log10(e / m / (32768.0 * 32768.0))) : -1000;
 -- 
-2.43.0
-

@@ -21,10 +21,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  4 files changed, 43 insertions(+)
 
 diff --git a/src/hassmic/main.c b/src/hassmic/main.c
-index 2788059..b5d8f62 100644
+index e568445..5a8bf8f 100644
 --- a/src/hassmic/main.c
 +++ b/src/hassmic/main.c
-@@ -2384,6 +2384,28 @@ static int kiosk_score(uint64_t end, int simulated)
+@@ -2548,6 +2548,28 @@ static int kiosk_score(uint64_t end, int simulated)
   *   micAsr (4 triggers, 2026-09-30), as loud as a quiet talker.  The gain took it for speech and came down for the
   *   command behind it (-32 instead of -26 dBFS in Home Assistant's recording), so it holds still while a sound plays,
   *   and over audio earsup held back across one.  sound: this audio has one in it (sound_in, earsup). */
@@ -50,10 +50,10 @@ index 2788059..b5d8f62 100644
 +    return 0;
 +}
 +
- static void send_out(const int16_t *pcm, size_t n, int sound)
+ static void send_out(const int16_t *pcm, size_t n, int sound, uint64_t at)
  {
      static int16_t out[1024 + MICDENOISE_FRAME];
-@@ -2395,6 +2417,7 @@ static void send_out(const int16_t *pcm, size_t n, int sound)
+@@ -2563,6 +2585,7 @@ static void send_out(const int16_t *pcm, size_t n, int sound, uint64_t at)
      case WAKEAUTO_PAUSE:
          /* the run listens on (Home Assistant waits 15 s for speech to begin): the sound now, in the pause */
          if (use_earcon == WAKE_SOUND_AUTO && state == LISTENING) {
@@ -113,5 +113,3 @@ index 9c4f696..e7281cb 100644
      n = make(0, 0.6, -50); n = make(n, 2, -50);
      r = run(-50, 0.6, n, 0, 0, &at);
 -- 
-2.43.0
-
