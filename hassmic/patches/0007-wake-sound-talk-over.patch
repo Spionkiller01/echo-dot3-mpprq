@@ -1,0 +1,260 @@
+From: Spionkiller01 <Spionkiller01@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 23:55:00 +0100
+Subject: [PATCH] Wake sound "Automatic": someone who talks over it is heard
+
+Home Assistant got silence for as long as the sound in the pause lasts, and for as long as its audio is held for the
+sound's removal (1.2 s): who began to speak then lost the first words. Now what is heard once the echo is over decides:
+someone talks, the audio goes out as it is (the sound taken out as far as earsup.c can); nobody, silence as before, since
+the sound alone is read as "Ja." and ends the request. Needs the setting "Wake sound removal"; the audio is held 0.3 s
+longer for it.
+
+Measured with "Ja?" recorded 20 times on a Dot 3 and 40 real commands laid over it.
+---
+ src/hassmic/earsup.c        | 12 ++++++++++--
+ src/hassmic/earsup.h        |  6 ++++++
+ src/hassmic/main.c          | 26 ++++++++++++++++++++------
+ src/hassmic/wakeauto.c      | 13 +++++++++++++
+ src/hassmic/wakeauto.h      |  4 ++++
+ tests/fake_ha_wake_sound.py | 24 ++++++++++++++++++++++++
+ tests/unit/wakeauto_test.c  |  4 ++++
+ 7 files changed, 81 insertions(+), 8 deletions(-)
+
+diff --git a/src/hassmic/earsup.c b/src/hassmic/earsup.c
+index 1d9f962..7782798 100644
+--- a/src/hassmic/earsup.c
++++ b/src/hassmic/earsup.c
+@@ -19,7 +19,7 @@
+ #define TAIL (RATE * 300 / 1000)            /* the room after the sound (guess) */
+ #define TAIL_DECAY 0.69f                    /* per hop (16 ms): -3.2 dB, 60 dB in 300 ms */
+ #define START_WAIT RATE                     /* the mixer can take ~0.4 s to pick a stream up (audio_mixer.c): give up after 1 s */
+-#define HOLD_MAX (START_WAIT + D_MAX + REF_MAX + TAIL + 2 * FR + 4096)
++#define HOLD_MAX (START_WAIT + D_MAX + REF_MAX + TAIL + EARSUP_MORE + 2 * FR + 4096)
+ #define QSTEP 64                            /* 4 ms steps for the delay search: 32 ms frames hardly see less */
+ #define NQ ((REF_MAX + FR) / QSTEP + 2)
+ #define NBAND 96                            /* the sound's strongest bins, for the search */
+@@ -39,6 +39,8 @@ static uint64_t held_at;
+ static size_t held_n;
+ static int16_t held[HOLD_MAX], out_buf[HOLD_MAX];
+ static float hf[HOLD_MAX], corr[HOLD_MAX];
++static size_t more;                         /* earsup_hold_more */
++static uint64_t echo_over;                  /* earsup_echo_over */
+ static int last_delay; static float last_match, last_red; static int last_ok;
+ 
+ /* ---------------------------------------------------------------- FFT, 512 points */
+@@ -122,6 +124,9 @@ static unsigned drops;                     /* under mu: held audio dropped (ears
+ unsigned earsup_dropped(void) { pthread_mutex_lock(&mu); unsigned d = drops; pthread_mutex_unlock(&mu); return d; }
+ void earsup_reset(void) { pthread_mutex_lock(&mu); holding = 0; held_n = 0; pthread_mutex_unlock(&mu); }
+ 
++void earsup_hold_more(size_t n) { pthread_mutex_lock(&mu); more = n < EARSUP_MORE ? n : EARSUP_MORE; pthread_mutex_unlock(&mu); }
++uint64_t earsup_echo_over(void) { pthread_mutex_lock(&mu); uint64_t t = echo_over; pthread_mutex_unlock(&mu); return t; }
++
+ int earsup_last(int *delay, float *match, float *reduction_db)
+ {
+     pthread_mutex_lock(&mu);
+@@ -131,7 +136,7 @@ int earsup_last(int *delay, float *match, float *reduction_db)
+ }
+ 
+ /* where the held audio may end: the echo of the whole sound has passed, or the mixer never took it */
+-static uint64_t window_end(void) { return reg.started ? reg.s1 + D_MAX + reg.len + TAIL + FR : reg.s0 + START_WAIT; }
++static uint64_t window_end(void) { return reg.started ? reg.s1 + D_MAX + reg.len + TAIL + FR + more : reg.s0 + START_WAIT; }
+ 
+ /* ---------------------------------------------------------------- the work, on the held audio (mu held) */
+ 
+@@ -281,6 +286,9 @@ size_t earsup_run(const int16_t *in, size_t n, uint64_t at, const int16_t **out,
+     if (reg.started) process();
+     else fprintf(stderr, "wake sound removal: the mixer never took the sound, %.2f s held\n", held_n / (double)RATE);
+     if (!last_ok || !reg.started) memcpy(out_buf, held, held_n * sizeof *held);
++    /* the room after the sound: 170 ms after the echo's end "Ja?" was 6 dB over the room on a Dot 3 (2027-01-01), 200 ms
++     * after it gone.  No echo found (speech far louder): the latest it can come */
++    echo_over = reg.started ? reg.s1 + (uint64_t)(last_ok ? last_delay > 0 ? last_delay : 0 : D_MAX) + reg.len + RATE / 5 : held_at + held_n;
+     *out = out_buf; *held_sound = 1;
+     size_t m = held_n;
+     holding = 0; held_n = 0; reg.on = 0;
+diff --git a/src/hassmic/earsup.h b/src/hassmic/earsup.h
+index e0dfd39..6e03d5d 100644
+--- a/src/hassmic/earsup.h
++++ b/src/hassmic/earsup.h
+@@ -31,6 +31,12 @@ unsigned earsup_dropped(void);              /* times held audio was dropped (the
+ /* 16 kHz mono in, at = its position; returns how many samples go on now, at *out (in itself, or held audio released
+  * at once).  *held_sound: what goes on had one of our sounds in it (the gain holds for it).  n: at most 4096 */
+ size_t earsup_run(const int16_t *in, size_t n, uint64_t at, const int16_t **out, int *held_sound);
++/* crumpet patch 0007: hold the sounds' audio this many samples longer (at most EARSUP_MORE), for the caller to hear whether
++ * someone talks on past the echo; 0 as before */
++#define EARSUP_MORE (16000 * 3 / 10)
++void   earsup_hold_more(size_t n);
++/* where the last sound's echo and the room after it are over, for what earsup_run just let go */
++uint64_t earsup_echo_over(void);
+ /* the last sound's result, for tests: delay of its echo after earsup_started in samples, match 0..1, dB taken off */
+ int    earsup_last(int *delay, float *match, float *reduction_db);
+ #endif
+diff --git a/src/hassmic/main.c b/src/hassmic/main.c
+index 7d897dd..a7e3d4e 100644
+--- a/src/hassmic/main.c
++++ b/src/hassmic/main.c
+@@ -129,6 +129,12 @@ static int wake_auto_armed;                         /* under lock: this run wait
+  * 2.1 s after the lead-in in 8 of 12 cuts, none with the sound silenced.  Not silenced there: people may be talking over it.
+  * Silence costs nothing here: the sound comes in a pause, and people speak once it has played */
+ static int wake_auto_quiet;
++/* crumpet patch 0007, under lock: but someone talks over that sound after all: Home Assistant gets it as it was, the sound
++ * taken out as far as it goes (earsup.c).  The speech recognition does not mind the rest of it under a voice (Dot 3, 16
++ * commands laid over 18 recordings of "Ja?": 2-9 % words wrong, 16-38 % with silence there).  On its own it must stay
++ * out: it reads "Ja.", and the pause after it ends the request.  Told apart by what is heard once the echo is over:
++ * nobody begins in those 0.4 s and is silent for the next 0.7 */
++static int wake_auto_talked;
+ /* crumpet patch 0003, under lock: samples of a follow-up's audio still to go to Home Assistant as silence.  The mixer
+  * says a question is played while its last 0.1 to 0.3 s are still on their way out of the speaker (the wake sound's
+  * echo comes 280 ms after the mixer took it): the microphone, open at once, heard the end of the Echo's own question,
+@@ -143,7 +149,7 @@ static void wake_sound_word(void)                   /* lock held: a wake word's
+ static void wake_sound_drop(void)                   /* lock held: what the wake word's sound was for is over */
+ {
+     atomic_fetch_and(&sounds_pending, ~(1 << SND_WAKE | 1 << SND_TOUCH | 1 << SND_WAKE_PAUSE));
+-    wake_auto.state = WAKEAUTO_OFF; wake_auto_armed = wake_auto_next = 0; wake_auto_quiet = 0;
++    wake_auto.state = WAKEAUTO_OFF; wake_auto_armed = wake_auto_next = 0; wake_auto_quiet = wake_auto_talked = 0; earsup_hold_more(0);
+ }
+ 
+ const char *core_name;                  /* name_make(), or -n (the PC) */
+@@ -1242,7 +1248,7 @@ static void pipeline_start(uint64_t from, int source)
+      * of b294fa0 (C1, C2) a follow-up Home Assistant asked for before a mute (continue_conversation, start_conversation
+      * after an announcement) opened the microphone on a muted Echo, and -w remote streamed through the mute */
+     int wait_auto = wake_auto_next;
+-    wake_auto_next = 0; wake_auto_armed = 0; wake_auto.state = WAKEAUTO_OFF; wake_auto_quiet = 0;
++    wake_auto_next = 0; wake_auto_armed = 0; wake_auto.state = WAKEAUTO_OFF; wake_auto_quiet = wake_auto_talked = 0; earsup_hold_more(0);
+     follow_quiet = source == PLUGIN_REQ_FOLLOW_UP ? FOLLOW_QUIET_MS * CAP_RATE / 1000 : 0;
+     if (core_muted()) { LOGT(LOG_REQUESTS, "muted: no run starts\n"); return; }
+     wake_auto_armed = wait_auto;
+@@ -1854,7 +1860,7 @@ static void mic_stopped(void)
+         if (lg) fprintf(stderr, ")\n");
+         mic_end.mode = MICEND_OFF;
+     }
+-    wake_auto.state = WAKEAUTO_OFF; wake_auto_armed = 0; wake_auto_quiet = 0;
++    wake_auto.state = WAKEAUTO_OFF; wake_auto_armed = 0; wake_auto_quiet = wake_auto_talked = 0; earsup_hold_more(0);
+     if (pausemove_active(&pause_mv)) {
+         /* Home Assistant ended the run (its VAD's timeout, nothing said after the word): what is held is for nobody */
+         LOGT(LOG_REQUESTS, "wake word in the request: the run ended in the pause after it (%llu ms of it left out)\n",
+@@ -2592,7 +2598,7 @@ static void send_out(const int16_t *pcm, size_t n, int sound, uint64_t at)
+             LOGT(LOG_REQUESTS, "wake sound: nothing said within %d ms of the wake word, played %s (silence to Home Assistant while it sounds)\n",
+                  WAKEAUTO_WAIT_MS, own ? "one's own pause sound" : "the wake sound");
+             sound_request(own ? SND_WAKE_PAUSE : SND_WAKE);
+-            wake_auto_quiet = 1;
++            wake_auto_quiet = 1; wake_auto_talked = 0; earsup_hold_more(EARSUP_MORE);
+             /* the pause goes on past the sound: it is shortened for as long after it as people take to speak */
+             pausemove_extend(&pause_mv, at + n + PAUSE_AFTER_SOUND);
+         }
+@@ -2611,7 +2617,7 @@ static void send_out(const int16_t *pcm, size_t n, int sound, uint64_t at)
+         }
+         if (m) {
+             micgain_run(&mic_gain, src, out, m);
+-            if (sound && wake_auto_quiet) memset(out, 0, m * sizeof out[0]);     /* the sound "auto" played: not for HA */
++            if (sound && wake_auto_quiet && !wake_auto_talked) memset(out, 0, m * sizeof out[0]);     /* the sound "auto" played: not for HA */
+             if (follow_quiet) {                         /* the end of our own question (FOLLOW_QUIET_MS) */
+                 size_t q = m < follow_quiet ? m : follow_quiet;
+                 memset(out, 0, q * sizeof out[0]);
+@@ -2650,7 +2656,7 @@ static int sound_in(uint64_t at, size_t n)
+ static int pause_conf(void *arg, uint64_t from, uint64_t to)
+ {
+     (void)arg;
+-    if (sound_in(from, (size_t)(to - from))) return wake_auto_quiet ? 0 : PAUSEMOVE_OWN;
++    if (sound_in(from, (size_t)(to - from))) return wake_auto_quiet && !wake_auto_talked ? 0 : PAUSEMOVE_OWN;
+     if (to > ring_n || (ring_n > RING_SAMPLES && from < ring_n - RING_SAMPLES)) return 100;
+     double db = 10 * log10(ring_power(from, to) / (32768.0 * 32768.0) + 1e-10);
+     double c = (db - pause_lo_db) / 6 * 100;
+@@ -2747,6 +2753,14 @@ static void send_mic(const int16_t *pcm, size_t n, uint64_t at)
+         unsigned drops = earsup_dropped();
+         m = earsup_run(pcm, k, at, &p, &held_sound);
+         if (earsup_dropped() != drops) pause_break("wake sound removal dropped audio");
++        if (held_sound && wake_auto_quiet && !wake_auto_talked) {
++            uint64_t p0 = at + k - m, over = earsup_echo_over();
++            if (over < p0) over = p0;
++            if (over < p0 + m && wakeauto_talk(&wake_auto, p + (over - p0), (size_t)(p0 + m - over))) {
++                wake_auto_talked = 1;
++                LOGT(LOG_REQUESTS, "wake sound: someone talks over it, that goes to Home Assistant\n");
++            }
++        }
+         /* m > k: held audio let go, up to this block's end; m < k: this block's start, a sound begins in it */
+         if (m) send_out(p, m, held_sound || sound_in(at, m), m > k ? at + k - m : at);
+         pcm += k; n -= k; at += k;
+diff --git a/src/hassmic/wakeauto.c b/src/hassmic/wakeauto.c
+index 67761e6..6728496 100644
+--- a/src/hassmic/wakeauto.c
++++ b/src/hassmic/wakeauto.c
+@@ -86,3 +86,16 @@ int wakeauto_run(struct wakeauto *w, const int16_t *pcm, size_t n, int own)
+     }
+     return 0;
+ }
++
++int wakeauto_talk(const struct wakeauto *w, const int16_t *pcm, size_t n)
++{
++    double line = w->floor_db + 8 - OVER_FLOOR_DB;      /* floor_db: the room + OVER_FLOOR_DB already */
++    if (line < w->level_db) line = w->level_db;
++    int ms = 0;
++    for (; n >= 160; pcm += 160, n -= 160) {
++        double e = 0;
++        for (int i = 0; i < 160; i++) e += (double)pcm[i] * pcm[i];
++        if (10 * log10(e / 160 / (32768.0 * 32768.0) + 1e-10) >= line) ms += 10;
++    }
++    return ms >= WAKEAUTO_TALK_MS;
++}
+diff --git a/src/hassmic/wakeauto.h b/src/hassmic/wakeauto.h
+index e395060..111ddb4 100644
+--- a/src/hassmic/wakeauto.h
++++ b/src/hassmic/wakeauto.h
+@@ -53,4 +53,8 @@ int wakeauto_run(struct wakeauto *w, const int16_t *pcm, size_t n, int own);
+ /* After WAKEAUTO_PAUSE (crumpet patch 0005): wait on for n more samples, what was heard so far counting.  The stream runs
+  * up to ~1 s behind the microphone after a wake word, so by the pause's decision the talker may be speaking already */
+ void wakeauto_more(struct wakeauto *w, size_t n);
++/* Crumpet patch 0007: whether someone talks in pcm (n samples, 16 kHz): WAKEAUTO_TALK_MS of 10 ms frames, in all, at the
++ * run's speech level and 8 dB over the room or more */
++#define WAKEAUTO_TALK_MS 100
++int wakeauto_talk(const struct wakeauto *w, const int16_t *pcm, size_t n);
+ #endif
+diff --git a/tests/fake_ha_wake_sound.py b/tests/fake_ha_wake_sound.py
+index 3a142fd..10ab67a 100644
+--- a/tests/fake_ha_wake_sound.py
++++ b/tests/fake_ha_wake_sound.py
+@@ -117,6 +117,30 @@ async def main(e):
+         await sync(c)
+     check(seen == {"speech", "pause"}, f"both seen: {sorted(seen)}")
+ 
++    # crumpet patch 0007: with the sound's removal on, someone who begins while it sounds reaches Home Assistant, a pause
++    # still has silence there.  The room from 2.5 to 7.5 s of the loop, then the talker: a word at 6.3 s has its sound
++    # at ~7.2 s and the talker just after
++    e.page.set(wake_sound_removal="on")
++    for what, (lo, hi) in (("quiet", (3.5, 4.0)), ("talked over", (6.25, 6.5))):
++        for attempt in range(4):
++            await at(e, lo, hi)
++            mark = len(e.log()); va.started.clear(); va.mic.clear(); va.stopped.clear()
++            e.wake()
++            await asyncio.wait_for(va.started.wait(), 5)
++            await until(lambda: re.search(r"wake sound: (nothing said|speech followed)", e.log()[mark:]), 5)
++            await asyncio.sleep(2.5)
++            log, mic = e.log()[mark:], bytes(va.mic[LEAD_IN:])
++            c.send_voice_assistant_event(Ev.VOICE_ASSISTANT_STT_VAD_END, None)
++            c.send_voice_assistant_event(Ev.VOICE_ASSISTANT_RUN_END, None)
++            await sync(c)
++            if "nothing said" in log: break
++        talked, v = "someone talks over it" in log, struct.unpack(f"<{len(mic) // 2}h", mic[:len(mic) // 2 * 2])
++        gone = sum(1 for i in range(0, len(v) - 799, 800) if not any(v[i:i + 800])) * 0.05     # silence made here, s
++        check("nothing said" in log and talked == (what == "talked over"), f"the sound in a pause, {what}: {'talked' if talked else 'nobody'}")
++        if what == "quiet": check(gone > 0.5 and blips(mic) == 0, f"  silence for Home Assistant in place of it ({gone:.2f} s, {blips(mic)} frames of the sound)")
++        else: check(gone < 0.1 and talker_at(mic) is not None, f"  none, the talker from {talker_at(mic)} s on ({gone:.2f} s of silence)")
++    e.page.set(wake_sound_removal="off")
++
+     # one's own for that pause alone (state/sounds/wake_pause.wav, sounds.c "wake_pause"): uploaded, the pause plays IT
+     # and not the wake sound; deleted, the wake sound plays in the pause again (main.c WAKEAUTO_PAUSE).  The PC's stand-in
+     # firmware has no wake sound file either: without an upload its built-in blip stands in (peak 3873, earcon_thread)
+diff --git a/tests/unit/wakeauto_test.c b/tests/unit/wakeauto_test.c
+index e7281cb..7e0e4bb 100644
+--- a/tests/unit/wakeauto_test.c
++++ b/tests/unit/wakeauto_test.c
+@@ -212,6 +212,10 @@ int main(void)
+         n = make(0, 1, -200);
+         int first = wakeauto_run(&w, buf, n, 0), again = wakeauto_run(&w, buf, n, 0);
+         check(first == WAKEAUTO_PAUSE && again == 0, "decided once", first);
++        /* crumpet patch 0007: does someone talk once the sound's echo is over */
++        n = make(0, 0.5, -200); check(!wakeauto_talk(&w, buf, n), "after the sound: the room alone is nobody talking", 0);
++        n = make(0, 0.5, -50); check(wakeauto_talk(&w, buf, n), "after the sound: a talker heard", 1);
++        check(!wakeauto_talk(&w, buf, 160 * (WAKEAUTO_TALK_MS / 10 - 1)), "after the sound: too short to be one", 0);
+     }
+     return bad;
+ }
+-- 
