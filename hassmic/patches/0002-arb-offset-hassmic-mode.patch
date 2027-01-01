@@ -17,10 +17,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 6 insertions(+)
 
 diff --git a/src/hassmic/main.c b/src/hassmic/main.c
-index d9e1038..bd55a4e 100644
+index 486f16f..b0cf665 100644
 --- a/src/hassmic/main.c
 +++ b/src/hassmic/main.c
-@@ -2721,6 +2721,12 @@ static void claim(const char *kw, int score, int prio, uint64_t end)   /* captur
+@@ -3066,6 +3066,12 @@ static void claim(const char *kw, int score, int prio, uint64_t end)   /* captur
       * scanning while this round listens: the wait it took (none when nobody was worth waiting for, arb.c "Rivals"),
       * then the claims of Echos that heard it a little later and the winner's "answers", 1 s at least.  Right after the
       * claim: its first copy is out before the scan stops anyway, the other two 30 and 80 ms on */
@@ -34,5 +34,3 @@ index d9e1038..bd55a4e 100644
      ble_quiet(w + 500 > 1000 ? (int)w + 500 : 1000);
      if (!due) { answer(end, 0); return; }
 -- 
-2.43.0
-

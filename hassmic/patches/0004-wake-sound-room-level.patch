@@ -22,11 +22,11 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  4 files changed, 43 insertions(+), 3 deletions(-)
 
 diff --git a/src/hassmic/main.c b/src/hassmic/main.c
-index 59050d9..2788059 100644
+index af354e6..e568445 100644
 --- a/src/hassmic/main.c
 +++ b/src/hassmic/main.c
-@@ -2442,6 +2442,19 @@ static int sound_in(uint64_t at, size_t n)
-     return 0;
+@@ -2654,6 +2654,19 @@ static void pause_break(const char *why)
+     pause_told();
  }
  
 +/* lock held, capture thread.  crumpet patch 0004: the room's level for the wake sound "auto", from the second that ends
@@ -45,7 +45,7 @@ index 59050d9..2788059 100644
  /* lock held: a pipeline's (or a changed setting's) first audio is at: the gain, the end and noise reduction start
   * there.  RNNoise first hears the ring's second before it (warm_pos, warm_end: tx_pump), local wake word only */
  static void mic_begin(uint64_t at)
-@@ -2458,9 +2471,9 @@ static void mic_begin(uint64_t at)
+@@ -2673,9 +2686,9 @@ static void mic_begin(uint64_t at)
      if (lg && mic_end.mode) fprintf(stderr, ", end heard here: %s", micend_names[mic_end.mode]);
      if (wake_auto_armed) {                          /* once a run: a changed setting starts the gain again, not this */
          wake_auto_armed = 0;
@@ -56,8 +56,8 @@ index 59050d9..2788059 100644
 +        wakeauto_start(&wake_auto, talker, room, at, talker_from > at ? talker_from : at, WAKEAUTO_WAIT_MS, ring_speech);
 +        if (lg) fprintf(stderr, ", wake sound after a pause only (room %.1f dBFS, the gain's floor %.1f)", room, mic_gain.noise_db);
      }
-     if (lg) fprintf(stderr, "\n");
-     warm_pos = warm_end = 0;
+     if (pause_armed) {                              /* once a run, as wake_auto */
+         pause_armed = 0;
 diff --git a/src/hassmic/wakeauto.c b/src/hassmic/wakeauto.c
 index 35d7df9..9eaeade 100644
 --- a/src/hassmic/wakeauto.c
@@ -119,5 +119,3 @@ index 9df59c8..9c4f696 100644
      n = make(0, 0.6, -50); n = make(n, 2, -200);
      r = run(-50, 0.6, n, 0, 0, &at);
 -- 
-2.43.0
-

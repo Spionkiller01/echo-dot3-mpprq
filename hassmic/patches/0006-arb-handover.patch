@@ -11,25 +11,25 @@ dropped before the other is told: never two for one request.  Beacons say who ca
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- src/hassmic/arb.c                     |  45 ++++++++--
+ src/hassmic/arb.c                     |  45 +++++++++++--
  src/hassmic/arb.h                     |   6 ++
  src/hassmic/core.h                    |   1 +
- src/hassmic/main.c                    | 108 +++++++++++++++++++++++-
+ src/hassmic/main.c                    | 108 ++++++++++++++++++++++++++++++-
  src/hassmic/proto_esphome.c           |   3 +
- tests/fake_ha_arbitration_handover.py | 115 ++++++++++++++++++++++++++
- 6 files changed, 271 insertions(+), 7 deletions(-)
- create mode 100644 tests/fake_ha_arbitration_handover.py
+ tests/fake_ha_arbitration_handover.py | 115 ++++++++++++++++++++++++++++++++++
+ tests/fake_ha_arbitration_rounds.py   |   6 +-
+ 7 files changed, 275 insertions(+), 9 deletions(-)
 
 diff --git a/src/hassmic/arb.c b/src/hassmic/arb.c
-index 7392ce8..6717f98 100644
+index 66c2b12..4aee78b 100644
 --- a/src/hassmic/arb.c
 +++ b/src/hassmic/arb.c
-@@ -222,7 +222,16 @@ enum { T_BEACON = 1, T_CLAIM = 4, T_PAIR = 5, T_GIVE = 6, T_MSG = 7 };   /* olde
- /* the beacon's flags byte.  F_HELLO: sent in the first beacons after a start or a join, when the sender counts nobody
-  * yet; every member answers at once.  Without it a restarted Echo, which the others still count for minutes
-  * (PEER_TTL_MS), would see none of them until their next beacon, up to BEACON_MAX_MS later.  Older builds ignore it */
--enum { F_QUIET = 1, F_KIOSK = 2, F_HELLO = 4 };
-+enum { F_QUIET = 1, F_KIOSK = 2, F_HELLO = 4, F_TAKE = 8 };      /* F_TAKE: takes a request over (below) */
+@@ -224,7 +224,16 @@ enum { T_BEACON = 1, T_CLAIM = 4, T_PAIR = 5, T_GIVE = 6, T_MSG = 7 };   /* olde
+  * (PEER_TTL_MS), would see none of them until their next beacon, up to BEACON_MAX_MS later.  F_MUTED: with F_QUIET,
+  * quiet only because its microphones are off, for the settings page not to call it arbitration off.  Older builds
+  * ignore both */
+-enum { F_QUIET = 1, F_KIOSK = 2, F_HELLO = 4, F_MUTED = 8 };
++enum { F_QUIET = 1, F_KIOSK = 2, F_HELLO = 4, F_MUTED = 8, F_TAKE = 128 };      /* F_TAKE: takes a request over (below); the far end of the byte, upstream counts up */
 +
 +/* crumpet patch 0006: the handover.  An Echo that waits for nobody (Rivals, above) answers at once, and now and then the
 + * wrong one does: the talker stood at the other, whose claim came 0.3 s later (2026-12-28: 13.6 dB answered, 20.9 dB
@@ -42,16 +42,16 @@ index 7392ce8..6717f98 100644
  
  #define KIOSK_PORT    2330      /* Kiosk Satellite's, fixed (HASSMIC_KIOSK_PORT: tests) */
  #define KIOSK_KEEP_MS 2000      /* their claims kept this long: copies within it are the same claim */
-@@ -244,7 +253,7 @@ static long long started, beacon_at, answer_at, beacon_gap, hello_until;
+@@ -247,7 +256,7 @@ static long long news_at; static int news = 3;         /* our flags changed then
  static int reported_peers = -1;
  static atomic_int notify;
  
--static struct peer { uint8_t id[8]; uint64_t ctr; long long seen; char node[NLEN]; uint32_t ip; int quiet, kiosk; } peers[NPEER];   /* node, ip, quiet (no rounds), kiosk: from its beacons */
-+static struct peer { uint8_t id[8]; uint64_t ctr; long long seen; char node[NLEN]; uint32_t ip; int quiet, kiosk, take; } peers[NPEER];   /* node, ip, quiet (no rounds), kiosk, take (F_TAKE): from its beacons */
+-static struct peer { uint8_t id[8]; uint64_t ctr; long long seen; char node[NLEN]; uint32_t ip; int quiet, kiosk, muted; } peers[NPEER];   /* node, ip, quiet (no rounds), kiosk, muted: from its beacons */
++static struct peer { uint8_t id[8]; uint64_t ctr; long long seen; char node[NLEN]; uint32_t ip; int quiet, kiosk, muted, take; } peers[NPEER];   /* node, ip, quiet (no rounds), kiosk, muted, take (F_TAKE): from its beacons */
  static struct claim { uint8_t id[8], kw[8]; int score, prio, won; long long at; } claims[NCLAIM];
  static unsigned claim_next;
  static struct cand {                                    /* Echos outside our network */
-@@ -277,6 +286,7 @@ static uint8_t give_pkt[5 + 32 + 8 + BLOB];
+@@ -280,6 +289,7 @@ static uint8_t give_pkt[5 + 32 + 8 + BLOB];
  static struct {
      uint8_t kw[8], cl[NPEER][8]; int score, prio, kiosk, open, decided, won, dirty, ngot, nwant, nheard, ncl; long long at, due;
      uint8_t got[NPEER][8]; unsigned slot[NPEER]; long long when[NPEER];
@@ -59,25 +59,25 @@ index 7392ce8..6717f98 100644
      uint8_t want[NPEER][8], heard[NPEER][8]; int waits[NPEER], hs[NPEER], hp[NPEER], hw[NPEER]; long long hat[NPEER];
  } round_;
  /* Rivals (above): o[] a ring, next ever taken, n kept; d = their score - ours, or D_* */
-@@ -663,7 +673,7 @@ static void beacon(int answer)                          /* answer: to another's
-     if (in_net) {
-         /* kiosk: takes part, the other way (an Echo with arbitration off is just quiet, whatever its mode) */
-         uint8_t f = (uint8_t)((!arbitrate || mode == ARB_KIOSK ? F_QUIET : 0) | (arbitrate && mode == ARB_KIOSK ? F_KIOSK : 0)
+@@ -668,7 +678,7 @@ static void beacon(int answer)                          /* answer: to another's
+          * it keeps its mode: the page and web.c's sync_judge go by it (arb_member_mode) */
+         uint8_t f = (uint8_t)((!arbitrate || muted || mode == ARB_KIOSK ? F_QUIET : 0) | (arbitrate && mode == ARB_KIOSK ? F_KIOSK : 0)
+                               | (arbitrate && muted ? F_MUTED : 0)
 -                              | (!answer && now_ms() < hello_until ? F_HELLO : 0));
 +                              | (!answer && now_ms() < hello_until ? F_HELLO : 0) | F_TAKE);
          put64(&b, next_ctr()); if (f) put(&b, &f, 1);
          tag(&b);
      }
-@@ -787,7 +797,7 @@ static void on_packet(const uint8_t *p, size_t n, long long now, uint32_t ip)
+@@ -799,7 +809,7 @@ static void on_packet(const uint8_t *p, size_t n, long long now, uint32_t ip)
               * answer, or it would not count us until our next beacon.  Not rate limited: only a holder of K gets here, once
               * per fresh counter */
              int f = fresh(pub, c, now);
--            if (f) { struct peer *pp = peer(pub); snprintf(pp->node, NLEN, "%s", nd); pp->ip = ip; pp->quiet = flags & F_QUIET; pp->kiosk = !!(flags & F_KIOSK); }
-+            if (f) { struct peer *pp = peer(pub); snprintf(pp->node, NLEN, "%s", nd); pp->ip = ip; pp->quiet = flags & F_QUIET; pp->kiosk = !!(flags & F_KIOSK); pp->take = !!(flags & F_TAKE); }
+-            if (f) { struct peer *pp = peer(pub); snprintf(pp->node, NLEN, "%s", nd); pp->ip = ip; pp->quiet = flags & F_QUIET; pp->kiosk = !!(flags & F_KIOSK); pp->muted = !!(flags & F_MUTED); }
++            if (f) { struct peer *pp = peer(pub); snprintf(pp->node, NLEN, "%s", nd); pp->ip = ip; pp->quiet = flags & F_QUIET; pp->kiosk = !!(flags & F_KIOSK); pp->muted = !!(flags & F_MUTED); pp->take = !!(flags & F_TAKE); }
              if (f && (!known || (flags & F_HELLO))) beacon(1);
              return;
          }
-@@ -851,6 +861,10 @@ static void on_packet(const uint8_t *p, size_t n, long long now, uint32_t ip)
+@@ -863,6 +873,10 @@ static void on_packet(const uint8_t *p, size_t n, long long now, uint32_t ip)
          if (round_.open && !memcmp(kw, round_.kw, 8) && d <= MEASURE_MS) {
              heard(id, now, k->score, k->prio, k->won);
              if (!k->won) sample(id, d, now);
@@ -88,7 +88,7 @@ index 7392ce8..6717f98 100644
              snprintf(late, sizeof late, ", %+lld ms%s", d, round_.decided ? ", after the decision" : "");
          }
          LOGT(LOG_ARBITRATION, "arbitration: %02x%02x%02x%02x %s, score %d%s%s\n", id[0], id[1], id[2], id[3], k->won ? "answers" : "heard it",
-@@ -1254,7 +1268,7 @@ long long arb_claim(const char *keyword, int score, int prio)
+@@ -1267,7 +1281,7 @@ long long arb_claim(const char *keyword, int score, int prio)
          }
      if (round_.open) rivals_take((round_.at + now) / 2);
      crypto_blake2b(round_.kw, 8, low, n);
@@ -97,8 +97,8 @@ index 7392ce8..6717f98 100644
      if (round_.kiosk) {
          due = kiosk_claim(keyword, score, now);
          snprintf(why, sizeof why, "%s", due ? " (Kiosk Satellite mode)" : !arbitrate ? ", arbitration off" : ", kiosk port not open");
-@@ -1321,6 +1335,27 @@ int arb_decide(void)
-     return win;
+@@ -1341,6 +1355,27 @@ void arb_muted(int now)
+     pthread_mutex_unlock(&lk);
  }
  
 +int arb_outbid(unsigned char to[8], char *nd, size_t cap, unsigned char word[8], int *by)
@@ -126,10 +126,10 @@ index 7392ce8..6717f98 100644
  {
      pthread_mutex_lock(&lk);
 diff --git a/src/hassmic/arb.h b/src/hassmic/arb.h
-index f483854..e303626 100644
+index 2294a53..06b8850 100644
 --- a/src/hassmic/arb.h
 +++ b/src/hassmic/arb.h
-@@ -77,4 +77,10 @@ int       arb_settled(void);
+@@ -82,4 +82,10 @@ int       arb_settled(void);
  /* 1: that member claimed in our last round (ARB_HASSMIC; "heard it" or "answers"), kept until the next one: it heard
   * the talker too.  duck.c takes the duck's "on" from those only.  Any lock but arb's */
  int       arb_round_claimed(const unsigned char id[8]);
@@ -141,10 +141,10 @@ index f483854..e303626 100644
 +int       arb_round_is(const unsigned char word[8], int ms);
  #endif
 diff --git a/src/hassmic/core.h b/src/hassmic/core.h
-index b005047..1c5f06d 100644
+index 28a639c..37e5f2b 100644
 --- a/src/hassmic/core.h
 +++ b/src/hassmic/core.h
-@@ -182,6 +182,7 @@ int  core_wake_active(int *list);                /* the active ones' indexes, th
+@@ -186,6 +186,7 @@ int  core_wake_active(int *list);                /* the active ones' indexes, th
  int  core_wake_set(const int *list, int n);      /* these active (duplicates and bad indexes dropped, at most 2): -1 if
                                                      none is left (nothing changes) */
  int  core_wake_max(void);                        /* how many may listen at once */
@@ -153,10 +153,10 @@ index b005047..1c5f06d 100644
  const char *core_wake_id(void);                  /* its model id ("" when no wake word heard yet); lock held */
  /* The engine (lock held): Amazon's (the model's own), microWakeWord (models in state/mww, mww.h), or Home Assistant's
 diff --git a/src/hassmic/main.c b/src/hassmic/main.c
-index 7e1018b..f7b9ca8 100644
+index 5a8bf8f..7d897dd 100644
 --- a/src/hassmic/main.c
 +++ b/src/hassmic/main.c
-@@ -1041,6 +1041,8 @@ static uint64_t run_end;         /* under lock: where this run's own wake word e
+@@ -1108,6 +1108,8 @@ static uint64_t run_end;         /* under lock: where this run's own wake word e
   * a reply or media Home Assistant plays here too (the echo canceller takes most of that out, not all), which
   * docs/SECURITY.md says */
  static int run_source;
@@ -165,7 +165,7 @@ index 7e1018b..f7b9ca8 100644
  /* under lock: setting answer_by_voice (off): "<wake word>, answer" answers a ringing Drop In or plugin's call too */
  static int answer_voice;
  /* Lock held.  heard_ms: when the engine last reported the wake word (on_wake; SIGUSR1 on the PC), stop_ms its last
-@@ -1176,7 +1178,7 @@ static void pipeline_start(uint64_t from, int source)
+@@ -1253,7 +1255,7 @@ static void pipeline_start(uint64_t from, int source)
      /* the word too: the setting, or Home Assistant asked for it (ESPHome's WAKE_WORD_AUDIO: its wake word check).  Its
       * length goes in the start only when asked: aioesphomeapi hands it on only to a subscriber with that flag, and
       * the setting alone streams as it always did (the lead-in first, the word in the transcript) */
@@ -174,7 +174,7 @@ index 7e1018b..f7b9ca8 100644
      replay_whole = (wake_in_request || wanted) && from && from == kw_end && kw_begin < kw_end;
      /* Home Assistant's wake word check (issue #393): it asks for the word only where its Voice Support app verifies
       * every active wake word (esphome/assist_satellite.py _wake_word_audio_wanted), and the app answers with where the
-@@ -2874,6 +2876,105 @@ static void answer(uint64_t from, int round)        /* capture thread: act on th
+@@ -3110,6 +3112,105 @@ static void answer(uint64_t from, int round)        /* capture thread: act on th
      if (!atomic_load(&streaming)) afe_done();          /* it stopped a ring, or cut a reply: the pipeline's end follows */
  }
  
@@ -280,7 +280,7 @@ index 7e1018b..f7b9ca8 100644
  static void claim(const char *kw, int score, int prio, uint64_t end)   /* capture thread */
  {
      /* The other Echos' claims are Wi-Fi broadcasts, and the BLE scan's share of the antenna loses them (ble.c): no
-@@ -2884,6 +2985,7 @@ static void claim(const char *kw, int score, int prio, uint64_t end)   /* captur
+@@ -3120,6 +3221,7 @@ static void claim(const char *kw, int score, int prio, uint64_t end)   /* captur
       * mode.  The score is a signal to noise ratio (100 = 1 dB): an Echo in a quiet room next door beats the one the
       * talker stands at, which hears him 15-20 dB louder but over more noise.  The claim carries the offset, so the
       * other Echos compare against it without a change of their own */
@@ -288,7 +288,7 @@ index 7e1018b..f7b9ca8 100644
      int off = arb_mode(-1) == ARB_HASSMIC ? arb_offset(INT_MIN) : 0;      /* (arb.c adds it in the other mode) */
      if (off) { score += off * 100; LOGT(LOG_ARBITRATION, "arbitration: offset %+d dB, score %d\n", off, score); }
      long long due = arb_claim(kw, score, prio), w = due ? due - mono_ms() : 0;
-@@ -3117,7 +3219,7 @@ static int arb_scan(const char *tag_id)
+@@ -3353,7 +3455,7 @@ static int arb_scan(const char *tag_id)
  static void arb_message(const unsigned char from[8], const char *node, unsigned ip, const unsigned char *p, size_t n, int all)
  {
      if (all) { duck_message(from, node, p, n); ringstop_message(from, node, p, n); pf_message(from, node, ip, p, n); }
@@ -297,7 +297,7 @@ index 7e1018b..f7b9ca8 100644
  }
  
  /* Arbitration pairing (Volume up + Volume down): a tap when it starts, the Bluetooth sounds for joined or not */
-@@ -4999,6 +5101,8 @@ static void *capture_thread(void *arg)
+@@ -5324,6 +5426,8 @@ static void *capture_thread(void *arg)
                  pthread_mutex_unlock(&core_lock);
              }
          }
@@ -305,12 +305,12 @@ index 7e1018b..f7b9ca8 100644
 +        take_over();
  
          pthread_mutex_lock(&core_lock);
-         if ((state == LISTENING || state == THINKING) && time(NULL) - state_since > PIPELINE_TIMEOUT) {
+         if ((state == LISTENING || state == THINKING) && mono_ms() - state_since > PIPELINE_TIMEOUT * 1000LL) {
 diff --git a/src/hassmic/proto_esphome.c b/src/hassmic/proto_esphome.c
-index a9d2355..99deb4d 100644
+index 6b14a65..f4d7f85 100644
 --- a/src/hassmic/proto_esphome.c
 +++ b/src/hassmic/proto_esphome.c
-@@ -1898,6 +1898,9 @@ static void start_run(unsigned audio_bytes, const char *phrase, const char *id)
+@@ -2123,6 +2123,9 @@ static void start_run(unsigned audio_bytes, const char *phrase, const char *id)
      /* the wake word heard: Home Assistant's duplicate check keys on it, and it runs the assistant of the select showing
       * it ("Wake word 2" -> "Assistant 2") */
      if (!phrase) phrase = core_wake_phrase();
@@ -322,7 +322,7 @@ index a9d2355..99deb4d 100644
       * leaves those out of speech to text and its VAD and accepts the wake word by them (a WAKE_WORD_END follows);
 diff --git a/tests/fake_ha_arbitration_handover.py b/tests/fake_ha_arbitration_handover.py
 new file mode 100644
-index 0000000..9361827
+index 0000000..b702e4c
 --- /dev/null
 +++ b/tests/fake_ha_arbitration_handover.py
 @@ -0,0 +1,115 @@
@@ -400,7 +400,7 @@ index 0000000..9361827
 +            except BlockingIOError: return got
 +    def told(got, kind): return [p for p in got if p[4] == 7 and p[21:29] == fid and p[38] == kind]
 +    # only the kitchen hears it from here on, unless said otherwise
-+    async def late(score, flags=b"\x08", prio=0, wait=0.3, answer=False):
++    async def late(score, flags=b"\x80", prio=0, wait=0.3, answer=False):
 +        beacon(flags); await asyncio.sleep(0.3); drain(); mark = len(a.text())
 +        a.wake(); await asyncio.sleep(wait); claim(score, prio); got = []; t0 = time.monotonic(); said = False
 +        while time.monotonic() - t0 < 1.4:
@@ -421,7 +421,7 @@ index 0000000..9361827
 +
 +    # the request handed to the study, which lost its round to the hallway's "answers"
 +    async def give(before=None, heard=True):
-+        beacon(b"\x08"); await asyncio.sleep(0.3); drain()
++        beacon(b"\x80"); await asyncio.sleep(0.3); drain()
 +        if heard:
 +            send(b"HMA1\x04" + nb8 + fid + fctr() + kw + struct.pack("<iBB", 100, 0, 1))
 +            await asyncio.sleep(0.1); b.wake(); await asyncio.sleep(0.4)
@@ -441,6 +441,21 @@ index 0000000..9361827
 +    sn.close()
 +
 +run(main, (a, b))
+diff --git a/tests/fake_ha_arbitration_rounds.py b/tests/fake_ha_arbitration_rounds.py
+index 2347c76..b68056b 100755
+--- a/tests/fake_ha_arbitration_rounds.py
++++ b/tests/fake_ha_arbitration_rounds.py
+@@ -138,8 +138,10 @@ async def main():
+     while time.monotonic() - t0 < 1:
+         try: p = sn.recv(512)
+         except BlockingIOError: await asyncio.sleep(0.005); continue
+-        # "HMA1", type 1, key, network, node, counter, [flags], MAC: without the flags byte it takes part
+-        if p[4] == 1 and p[5:37] == a.pub() and len(p) == 5 + 32 + 8 + 1 + p[45] + 8 + 16: said.append(round(time.monotonic() - t0, 2))
++        # "HMA1", type 1, key, network, node, counter, [flags], MAC: without the flags byte, or with neither quiet (1) nor muted (8) in it, it takes part
++        if p[4] != 1 or p[5:37] != a.pub(): continue
++        at = 5 + 32 + 8 + 1 + p[45] + 8
++        if len(p) == at + 16 or len(p) == at + 17 and not p[at] & 9: said.append(round(time.monotonic() - t0, 2))
+     sn.close()
+     check(len(said) >= 3, f"its microphones on again: said three times (s after): {said}")
+     check(await until(lambda: b.st("arbitration_peers") == 1 and not b.page.state()["arbitration"]["members"][0]["muted"], 5), "  and counted at once")
 -- 
-2.43.0
-
